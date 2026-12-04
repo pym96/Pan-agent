@@ -31,18 +31,27 @@ test("C-CUT-01 default README route installs and launches only the TypeScript pr
 	const historical = markdownSection(packageGuide, "## License and distribution status");
 	assert.ok(historical.includes("npm install -g --ignore-scripts https://github.com/pym96/Pan-agent/releases/download/v0.1.9/pan-agent-0.1.9.tgz"));
 	assert.ok(historical.includes("3f6783bd6674e9e57e49dac7d67a183313a6c61d3a9f1117b476019ab5c3aeab"));
-	assert.match(install, /prebuilt/);
+	assert.match(markdownSection(packageGuide, "## Install"), /prebuilt/);
+	assert.match(install, /pan-agent demo/);
+	assert.match(install, /\[watch a recorded session\]\(https:\/\/[^)]+\.mp4\)/);
+	assert.match(readme, /\[Package guide\]\(typescript\/README\.md\)/);
+	assert.match(readme, /\[MIT license\]\(LICENSE\)/);
+	assert.doesNotMatch(readme, /web_fetch|--native-sandbox|docs\/evidence|source candidate|current public release is/i);
 	assert.match(configure, /read -r -s DEEPSEEK_API_KEY/);
 	assert.match(configure, /export DEEPSEEK_API_KEY/);
 	assert.match(configure, /pan-agent configure/);
-	assert.match(firstTask, /\ncd pan-first-task\npan-agent\n/);
-	assert.match(firstTask, /--workspace DIR/);
-	assert.match(firstTask, /--memory-root DIR/);
-	assert.match(firstTask, /history outside the workspace/);
+	assert.match(firstTask, /project directory/);
+	assert.match(firstTask, /\npan-agent\n/);
+	assert.match(firstTask, /Create hello\.txt/);
+	assert.match(firstTask, /:exit/);
+	const workspace = markdownSection(packageGuide, "### Submit your first task");
+	assert.match(workspace, /--workspace DIR/);
+	assert.match(workspace, /--memory-root DIR/);
+	assert.match(workspace, /directories must be disjoint/);
 	assert.doesNotMatch(`${install}\n${configure}\n${firstTask}`, /python3|PYTHONPATH|pip install|--prefix typescript/i);
 	// The original source-only route and exact wording remain SHA-bound in
 	// scripts/history-replay; source development remains a supported entry.
-	const sourceRoute = markdownSection(readme, "## Default product path | TypeScript Native");
+	const sourceRoute = markdownSection(packageGuide, "## Run from source (developers)");
 	assert.match(sourceRoute, /npm --prefix typescript ci --ignore-scripts/);
 	assert.match(sourceRoute, /npm --prefix typescript run agent --/);
 	assert.match(sourceRoute, /--kernel native/);
@@ -52,7 +61,7 @@ test("C-CUT-01 default README route installs and launches only the TypeScript pr
 });
 
 test("C-CUT-04 and C-CUT-08 classify every retained non-product lane", async () => {
-	const readme = await text("README.md");
+	const designIndex = await text("docs/design/README.md");
 	for (const row of [
 		"| TypeScript Native working stack | **Product** |",
 		"| Python evented TUI/runtime | **reference-only** |",
@@ -62,12 +71,11 @@ test("C-CUT-04 and C-CUT-08 classify every retained non-product lane", async () 
 		"| Proof packs and evaluators | **experiment/reference** |",
 		"| Benchmark machinery | **experiment/reference** |",
 	]) {
-		assert.ok(readme.includes(row), `missing classification row: ${row}`);
+		assert.ok(designIndex.includes(row), `missing classification row: ${row}`);
 	}
-	assert.match(readme, /Reference-only Python TUI/);
-	assert.match(readme, /python3 -m workspace_agent_harness\.tui/);
+	assert.match(designIndex, /Reference-only Python TUI/);
+	assert.match(designIndex, /python3 -m workspace_agent_harness\.tui/);
 
-	const designIndex = await text("docs/design/README.md");
 	assert.match(designIndex, /## Authoritative product/);
 	assert.match(designIndex, /## Reference-only implementation/);
 	assert.match(designIndex, /## Historical experiment and evaluation designs/);

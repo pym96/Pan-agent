@@ -142,3 +142,17 @@ The Human-accepted architecture history remains indexed in [`../adr/README.md`](
 - [Native macOS sandbox #172](native-macos-sandbox.md): opt-in shared workspace, host-mediated files and actual offline Seatbelt Shell; candidate pending independent/Human review.
 
 - [Native Linux sandbox #173](native-linux-sandbox.md) documents the Bubblewrap and FUSE workspace, supported installation and offline policy.
+
+## Retained implementation catalog
+
+| Area | Classification |
+|---|---|
+| TypeScript Native working stack | **Product** |
+| Python evented TUI/runtime | **reference-only** |
+| ReAct mechanism | **experiment/reference** |
+| Protocol reliability | **experiment/reference** |
+| DeepSeek campaigns | **experiment/reference** |
+| Proof packs and evaluators | **experiment/reference** |
+| Benchmark machinery | **experiment/reference** |
+
+Reference-only Python TUI: `python3 -m workspace_agent_harness.tui` belongs to the historical implementation, not the installed Pan product or its setup path.

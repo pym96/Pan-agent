@@ -8,7 +8,7 @@ The native workspace sandbox is the default interactive backend in npm 0.1.10. T
 pan-agent --native-sandbox --native-offline --workspace /absolute/project --memory-root /absolute/disjoint/archives
 ```
 
-Use a normal interactive terminal with Node 22.19.0+ on macOS, `/usr/bin/sandbox-exec` and `/usr/bin/otool`. The installed package has compiled JavaScript; it needs no source checkout/compiler, Docker, Python, new npm dependency or service. The option applies to the ordinary interactive CLI only. `loop`/`goal`/`execution` retain their existing interfaces and do not accept this native flag. Use `--trusted-local` to select host-user authority explicitly or `--sandbox-root` for Docker. Docker/native flags cannot be combined. See the [current interactive fallback policy](../../README.md#native-workspace-sandbox).
+Use a normal interactive terminal with Node 22.19.0+ on macOS, `/usr/bin/sandbox-exec` and `/usr/bin/otool`. The installed package has compiled JavaScript; it needs no source checkout/compiler, Docker, Python, new npm dependency or service. The option applies to the ordinary interactive CLI only. `loop`/`goal`/`execution` retain their existing interfaces and do not accept this native flag. Use `--trusted-local` to select host-user authority explicitly or `--sandbox-root` for Docker. Docker/native flags cannot be combined. See the [current interactive fallback policy](../../typescript/README.md#native-workspace-sandbox).
 
 ## Boundary and composition
 
