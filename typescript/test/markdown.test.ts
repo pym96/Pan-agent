@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PassThrough } from 'node:stream';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { RunArchiveStore } from '../src/memory/run-archive.ts';
+import { stripVTControlCharacters } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { markdownRows, paintMarkdown } from '../src/tui/markdown.ts';
-import { width, graphemes } from '../src/tui/daily-editor.ts';
+import { width, graphemes, wrap } from '../src/tui/daily-editor.ts';
 import { DailyWorkspace } from '../src/tui/daily-workspace.ts';
 import { createCompactPresentation } from '../src/tui/presentation.ts';
 import type { TuiOptions } from '../src/tui/tui.ts';
@@ -33,7 +35,7 @@ function fixture(extra:Partial<TuiOptions>={}){
  const output=Object.assign(new PassThrough(),{isTTY:true,columns:80,rows:35});let frame='';output.on('data',b=>{frame+=String(b);});
  const presentation=createCompactPresentation();let requests=0;let approval:((r:unknown,s:AbortSignal)=>Promise<unknown>)|undefined;const session={setApprovalChannel(channel:typeof approval){approval=channel;},cancel(){},close:async()=>{},contextMessageCount:0,runTask(){requests++;throw Error('No calls');}};
  const ui=new DailyWorkspace({input,output,presentation,session,workspace:'/tmp',provider:'fixture',model:'fixture',...extra} as unknown as TuiOptions);
- return {ui,presentation,output,frame:()=>frame,requests:()=>requests,approval:()=>approval};
+ return {ui,presentation,input,output,frame:()=>frame,requests:()=>requests,approval:()=>approval};
 }
 test('actual workspace renders assistant only, retains raw input and tool rows, handles stream/resize/NO_COLOR',()=>{
  const old=process.env.NO_COLOR;process.env.NO_COLOR='';const f=fixture();if(old===undefined)delete process.env.NO_COLOR;else process.env.NO_COLOR=old;
@@ -49,12 +51,44 @@ test('actual workspace renders assistant only, retains raw input and tool rows, 
  for(const columns of [40,120,80]){f.output.columns=columns;f.ui.draw();assert.equal(f.ui.entries.find(e=>e.role==='Pan')!.text,raw);}
  assert.equal(f.requests(),0);
 });
-test('actual replay final response uses same Markdown projection without rewriting records or calling session',async()=>{
- const root=await mkdtemp(join(tmpdir(),'md-replay-'));await mkdir(join(root,'runs/r'),{recursive:true});await writeFile(join(root,'runs/r/manifest.json'),'{}');await writeFile(join(root,'runs/r/events.jsonl'),'');
- const records=[{type:'model.turn_settled',runId:'r',text:sample}];const before=JSON.stringify(records);
- const f=fixture({archiveStore:{root,readArchive:async()=>records} as never});f.ui.editor.insert(':replay r');f.ui.key(undefined,{name:'return'});
- for(let i=0;i<100&&!f.ui.overlay?.assistantText;i++)await new Promise(r=>setTimeout(r,5));
- assert.equal(f.ui.overlay?.assistantText,sample);assert.ok(f.frame().includes('▌ Recovery report'));assert.ok(f.frame().includes('print("**literal**")'));assert.equal(JSON.stringify(records),before);assert.equal(f.requests(),0);
+test('sealed replay scrolls every wrapped Markdown row with terminal keys and clamps after resize',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'md-replay-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const store=await RunArchiveStore.open(root), writer=await store.beginRun('r');
+ const answer=[sample,...Array.from({length:29},(_,i)=>'line '+i),('界é👩‍💻').repeat(40)+' END'].join('\n');
+ await writer.append({type:'run.started',runId:'r',task:'fixture'});
+ await writer.append({type:'model.turn_settled',runId:'r',text:answer});
+ await writer.append({type:'run.terminal',runId:'r',status:'completed'});
+ await writer.settle('terminal','completed');
+ const records=await store.readArchive('r');
+ const f=fixture({archiveStore:store});
+ f.output.columns=40;f.output.rows=12;
+ let frame='';f.output.on('data',chunk=>{frame=String(chunk);});
+ f.ui.start();t.after(()=>f.ui.dispose());
+ f.input.write(':replay r\r');
+ for(let i=0;i<100&&f.ui.overlay?.assistantText===undefined;i++)await new Promise(r=>setTimeout(r,5));
+ const view=f.ui.overlay!;
+ assert.equal(view.assistantText,answer);
+ const checkBody=(expected:string[],offset:number)=>{
+  const body=[...frame.matchAll(/\x1b\[(\d+);1H([^]*?)\x1b\[0m/g)]
+   .map(m=>stripVTControlCharacters(m[2]!)).filter(row=>row.startsWith('│ '));
+  assert.equal(view.offset,offset);
+  assert.deepEqual(body,expected.slice(offset,offset+f.output.rows-6));
+ };
+ for(const [columns,rows] of [[40,12],[100,25],[40,12]] as const){
+  f.output.columns=columns;f.output.rows=rows;f.output.emit('resize');
+  const expected=[...[view.title,...view.lines].flatMap(line=>wrap(line,columns-3)),...markdownRows(answer,columns-3).map(row=>row.text)].map(line=>'│ '+line);
+  const end=Math.max(0,expected.length-(rows-6));
+  for(let i=0;i<=end;i++)f.input.write('\x1b[5~');
+  checkBody(expected,0);
+  for(let offset=1;offset<=end;offset++){f.input.write('\x1b[B');checkBody(expected,offset);}
+  f.input.write('\x1b[6~');checkBody(expected,end);
+  f.input.write('\x1b[A');checkBody(expected,Math.max(0,end-1));
+  f.input.write('\x1b[5~');checkBody(expected,Math.max(0,end-6));
+  f.input.write('\x1b[6~');checkBody(expected,Math.min(end,Math.max(0,end-6)+5));
+ }
+ assert.deepEqual(await store.readArchive('r'),records);
+ assert.equal(f.requests(),0);
 });
 
 test('approval prompts remain literal and TERM=dumb suppresses generated Markdown styles',async()=>{

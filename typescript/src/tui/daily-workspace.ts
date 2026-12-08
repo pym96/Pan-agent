@@ -1,6 +1,6 @@
 import { copyOutput } from './copy-output.ts';
 import { credentialGuidance } from './credential-guidance.ts';
-import { markdownRows, paintMarkdown, type StyledCell } from './markdown.ts';
+import { markdownRows, paintMarkdown } from './markdown.ts';
 import { StringDecoder } from 'node:string_decoder';
 import type { ReadStream, WriteStream } from 'node:tty';
 import { readdir, lstat } from 'node:fs/promises';
@@ -19,13 +19,16 @@ import type { ApprovalRequest, ApprovalDecision, ApprovalChoice } from '../runti
 
 type Focus='composer'|'attachments'|'transcript';
 type Entry={role:'You'|'Pan'|'Tool'|'Notice';text:string;status:string};
+type FrameRow={text:string;kind?:string;painted?:boolean};
+type Overlay={title:string;lines:string[];offset:number;focus:Focus;assistantText?:string;copyLines?:()=>readonly string[];
+ answerLayout?:{source:string;columns:number;rows:string[]}};
 type Picker={editor:DailyEditor;names:readonly string[];index:number;loading:boolean;capturing:boolean;abort:AbortController};
 /** TTY-only projection. Session, capture authority and archive implementation remain external. */
 export class DailyWorkspace {
  readonly editor=new DailyEditor();
  phase:'idle'|'running'|'cancelling'|'command'|'closed'='idle';
  focus:Focus='composer'; selected:AttachmentSnapshot[]=[]; chip=0;
- entries:Entry[]=[]; picker?:Picker; overlay?:{title:string;lines:string[];offset:number;focus:Focus;assistantText?:string;copyLines?:()=>readonly string[]};
+ entries:Entry[]=[]; picker?:Picker; overlay?:Overlay;
  safePaste=false; notice='Ready · Operations requiring permission ask before execution';
  approval?:{request:ApprovalRequest;choice:number;choices:ApprovalChoice[];settle:(choice:ApprovalChoice)=>void};
  toolCursor=0;
@@ -169,7 +172,7 @@ export class DailyWorkspace {
    this.draw();return;
   }
   if(key.ctrl&&key.name==='v'&&!this.picker&&!this.overlay){this.safePaste=!this.safePaste;this.focus='composer';this.draw();return;}
-  if(this.overlay){if(enter||key.ctrl&&key.name==='g'){this.focus=this.overlay.focus;this.overlay=undefined;this.barrier=true;}else if(key.name==='up'||key.name==='pageup')this.overlay.offset=Math.max(0,this.overlay.offset-(key.name==='up'?1:5));else if(key.name==='down'||key.name==='pagedown')this.overlay.offset=Math.min(Math.max(0,this.overlay.lines.length-1),this.overlay.offset+(key.name==='down'?1:5));this.draw();return;}
+  if(this.overlay){if(enter||key.ctrl&&key.name==='g'){this.focus=this.overlay.focus;this.overlay=undefined;this.barrier=true;}else if(key.name==='up'||key.name==='pageup')this.overlay.offset=Math.max(0,this.overlay.offset-(key.name==='up'?1:5));else if(key.name==='down'||key.name==='pagedown')this.overlay.offset+=key.name==='down'?1:5;this.draw();return;}
   if(this.picker){const p=this.picker;if(key.ctrl&&key.name==='g'){this.closePicker(true);return;}if(enter){this.notice='Tab Attach · Ctrl-G Back';this.draw();return;}if(p.capturing)return;if(key.name==='tab'&&!key.shift){this.select();return;}
    if(key.name==='up'||key.name==='tab'&&key.shift)p.index=Math.max(0,p.index-1);else if(key.name==='down')p.index=Math.min(Math.max(0,this.matches().length-1),p.index+1);else if(key.name==='left')p.editor.move(-1);else if(key.name==='right')p.editor.move(1);else if(key.name==='backspace'){p.editor.backspace();p.index=0;}else if(this.printable(text,key)){p.editor.insert(text!);p.index=0;}this.draw();return;}
   if(key.ctrl&&key.name==='g'){if(this.historyIndex!==undefined)this.restoreHistory();this.focus='composer';this.safePaste=false;this.draw();return;}
@@ -247,6 +250,9 @@ export class DailyWorkspace {
   const mode=this.options.fallback?.status||(this.options.executionMode?.startsWith('native-')?(this.options.executionMode.endsWith('offline')?'Native offline':'Native GET'):'');
   return ['Pan · Compat'+host,this.options.sessionTaskLabel,this.options.sessionNpmTest?'NPM TEST':'',this.options.sessionAuto?'SESSION AUTO':'',mode,terminalText(this.options.model)].filter(Boolean).join(' · ');
  }
+ private assistantRows(source:string,columns:number):string[] {
+  return markdownRows(source,columns).map(row=>'│ '+paintMarkdown(row.cells,columns,this.color).text);
+ }
  private commitTranscript():string {
   const lines:string[]=[];
   while(this.committed<this.entries.length){
@@ -256,7 +262,7 @@ export class DailyWorkspace {
    lines.push(`${role} · ${entry.status}`);
    // The terminal wraps logical lines and reflows them when the window changes.
    if(entry.role==='Pan'){
-    for(const row of markdownRows(entry.text,Infinity))lines.push('│ '+paintMarkdown(row.cells,Infinity,this.color).text);
+    for(const line of this.assistantRows(entry.text,Infinity))lines.push(line);
    }else if(this.activities.has(entry))lines.push('│ '+entry.text);
    else for(const line of entry.text.split('\n'))lines.push('│ '+terminalText(line));
    this.committed++;
@@ -308,31 +314,38 @@ export class DailyWorkspace {
   const enter=this.modal?'':'\r\x1b[2K\x1b[?1049h';
   this.modal=true;
   const composer=Math.min(view.lines.length,Math.max(1,Math.floor(h/3)));
-  const rows:{text:string;kind?:string;cells?:StyledCell[]}[]=[];
+  const rows:FrameRow[]=[];
   let cursor={row:0,col:0};
   if(!this.supported())rows.push({text:'Pan · Resize terminal (min 40 x 12)'});
   else {
    rows.push({text:this.header()+' · '+(this.overlay?'preview':this.picker?'picker':'composer')+' · '+this.phase});
    const matches=this.matches(),p=this.picker;const pickerRows=p?Math.min(7,Math.max(3,h-5-composer-1)):0;const bodyRows=h-5-composer-pickerRows;
-   let body:{text:string;kind?:string;cells?:StyledCell[]}[]=[];
+   let body:FrameRow[]=[];
    if(this.copyReceipt){
     const receipt=this.copyReceipt,lines=['Copy output',...receipt.lines].flatMap(line=>wrap(line,w-3));
     receipt.offset=Math.min(receipt.offset,Math.max(0,lines.length-bodyRows));
     body=lines.slice(receipt.offset,receipt.offset+bodyRows).map(text=>({text}));
    }else if(this.overlay){
     const overlay=this.overlay;
-    const lines:{text:string;cells?:StyledCell[]}[]=[];
+    const lines:FrameRow[]=[];
     const end=overlay.offset+bodyRows;
     // Wrapping the visible prefix is sufficient both to fill the screen and to clamp at EOF.
     for(let i=-1;i<overlay.lines.length && lines.length<end;i++){
      const logicalLine=i<0?overlay.title:overlay.lines[i]!;
      for(const text of wrap(logicalLine,w-3))lines.push({text:'│ '+text});
     }
+    let answerRows:readonly string[]=[];
     if(lines.length<end && overlay.assistantText!==undefined){
-     for(const row of markdownRows(overlay.assistantText,w-3))lines.push({text:'│ '+row.text,cells:[{text:'│'},{text:' '},...row.cells]});
+     const source=overlay.assistantText, columns=w-3;
+     if(overlay.answerLayout?.source!==source || overlay.answerLayout.columns!==columns){
+      overlay.answerLayout={source,columns,rows:this.assistantRows(source,columns)};
+     }
+     answerRows=overlay.answerLayout.rows;
     }
-    overlay.offset=Math.min(overlay.offset,Math.max(0,lines.length-bodyRows));
+    overlay.offset=Math.min(overlay.offset,Math.max(0,lines.length+answerRows.length-bodyRows));
     body=lines.slice(overlay.offset,overlay.offset+bodyRows);
+    const answerStart=Math.max(0,overlay.offset-lines.length);
+    for(const text of answerRows.slice(answerStart,answerStart+bodyRows-body.length))body.push({text,painted:true});
    }
    rows.push(...body.slice(-bodyRows));
    if(p){const safe=terminalText(p.editor.text),before=terminalText(p.editor.text.slice(0,p.editor.caret));const col=graphemes(before).reduce((n,g)=>n+width(g),0);const start=Math.max(0,col-(w-5));let off=0,skipped=0;const visible=graphemes(safe).filter(g=>{const n=off;off+=width(g);if(n<start){skipped=off;return false;}return true;}).join('');rows.push({text:`File ${p.capturing?'Capturing':p.loading?'Loading':`${matches.length? p.index+1:0}/${matches.length}`} · Tab Attach · Ctrl-G Back`});cursor={row:rows.length,col:Math.min(w-1,2+col-skipped)};rows.push({text:'@ '+visible,kind:'focus'});const count=pickerRows-2;const begin=Math.max(0,p.index-count+1);for(let i=0;i<count;i++){const index=begin+i;rows.push({text:matches[index]===undefined?'':`${index===p.index?'>':' '} ${terminalText(matches[index]!)}`,kind:index===p.index?'focus':undefined});}}
@@ -346,7 +359,7 @@ export class DailyWorkspace {
   let frame=enter+'\x1b[?25l\x1b[H\x1b[J';
   for(const [i,row] of rows.slice(0,h).entries()){
    const style=!this.color?'':row.kind==='focus'?'\x1b[38;2;0;215;215m':row.kind==='secondary'?'\x1b[38;2;155;155;155m':'';
-   frame+=`\x1b[${i+1};1H`+style+(row.cells?paintMarkdown(row.cells,w,this.color).text:clip(row.text,w))+'\x1b[0m';
+   frame+=`\x1b[${i+1};1H`+style+(row.painted?row.text:clip(row.text,w))+'\x1b[0m';
   }
   this.output.write(frame+`\x1b[${Math.min(h,cursor.row+1)};${Math.min(w,cursor.col+1)}H\x1b[?25h`);
  }
