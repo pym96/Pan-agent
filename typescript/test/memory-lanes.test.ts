@@ -364,9 +364,12 @@ test("killed in-place tail repair is repeatable before and after truncate, durin
 		if (point === "after truncate") {
 			const journal = join(ownerDir, "tail-repair.json");
 			const original = await readFile(journal);
-			await writeFile(journal, "{");
-			await assert.rejects(store.recoverRun("old"), ArchiveIntegrityError);
-			assert.equal(await readFile(path, "utf8"), first);
+			const wrongCount = { ...JSON.parse(original.toString("utf8")), tornBytes: 5 };
+			for (const damaged of ["{", JSON.stringify(wrongCount)]) {
+				await writeFile(journal, damaged);
+				await assert.rejects(store.recoverRun("old"), ArchiveIntegrityError);
+				assert.equal(await readFile(path, "utf8"), first);
+			}
 			await writeFile(journal, original);
 		}
 		await RunArchiveStore.open(root);

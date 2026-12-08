@@ -214,8 +214,8 @@ interface TailRepair {
 
 function parseRepair(bytes: Buffer, inode: string): TailRepair {
 	try {
-		const plan = JSON.parse(bytes.toString("utf8"));
-		if (plan?.inode === inode && Number.isSafeInteger(plan.prefixBytes) && plan.prefixBytes >= 0 &&
+		const { checksum, ...plan } = JSON.parse(bytes.toString("utf8"));
+		if (checksum === sha256Hex(canonicalJson(plan)) && plan.inode === inode && Number.isSafeInteger(plan.prefixBytes) && plan.prefixBytes >= 0 &&
 			Number.isSafeInteger(plan.tornBytes) && plan.tornBytes >= 0 &&
 			typeof plan.prefixHash === "string" && /^[0-9a-f]{64}$/.test(plan.prefixHash) &&
 			typeof plan.originalHash === "string" && /^[0-9a-f]{64}$/.test(plan.originalHash)) return plan;
@@ -411,7 +411,7 @@ export class RunArchiveWriter {
 				if (!currentTail.equals(suffix)) {
 					if (!plan) {
 						const journal: TailRepair = { inode, prefixBytes: offset, tornBytes, prefixHash: sha256Hex(prefix), originalHash: sha256Hex(raw) };
-						await publish(planPath, JSON.stringify(journal), 0o600);
+						await publish(planPath, canonicalJson({ ...journal, checksum: sha256Hex(canonicalJson(journal)) }), 0o600);
 					}
 					if (currentTail.length) await handle.truncate(offset);
 					let written = 0;
