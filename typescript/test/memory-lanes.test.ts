@@ -87,6 +87,77 @@ function sha256(body: string): string {
 	return createHash("sha256").update(body, "utf8").digest("hex");
 }
 
+// The literal UTF-8 files and digests below were produced by the v1 writer at
+// a0b6fa4c. They anchor verification independently of today's writer.
+const firstV1Line = '{"previous_hash":null,"record":{"a":[{"a":"🙂","z":false},[]],"z":"雪"},"run_id":"v1","schema":"run-archive-record/v1","sequence":0}';
+const settledV1Line = '{"previous_hash":"sha256:89aeeb44e25c9e0d6496408a76d9ca883eeb2ddffb11bf8703bff84de59728c9","record":{"reason":"ok","settled_state":"terminal","type":"run.settled"},"run_id":"v1","schema":"run-archive-record/v1","sequence":1}';
+const v1Events = firstV1Line + "\n" + settledV1Line + "\n";
+const v1Manifest = '{"events_sha256":"973470a19c5c1177055cdecd44d694a36f98ff5f3f295efaeeed2a9a672742b8","head_hash":"sha256:dda9759abd1a81be27dd691516841c94ec31ccc620167ded71135d2709075ee8","record_count":2,"run_id":"v1","schema":"run-archive-manifest/v1","settled_reason":"ok","settled_state":"terminal"}\n';
+
+test("archive and ledger preserve historical v1 bytes, including nested keys and Unicode", async () => {
+	const manifest = JSON.parse(v1Manifest);
+	const records = [{ z: "雪", a: [{ z: false, a: "🙂" }, []] }, { reason: "ok", settled_state: "terminal", type: "run.settled" }];
+	for (const firstRecord of [records[0]!, { a: [{ a: "🙂", z: false }, []], z: "雪" }]) {
+		const root = await workspace();
+		const store = await RunArchiveStore.open(root);
+		const writer = await store.beginRun("v1");
+		await writer.append(firstRecord);
+		await writer.settle("terminal", "ok");
+		assert.equal(await readFile(join(root, "runs/v1/events.jsonl"), "utf8"), v1Events);
+		assert.equal(await readFile(join(root, "runs/v1/manifest.json"), "utf8"), v1Manifest);
+		assert.deepEqual(await store.readArchive("v1"), records);
+	}
+
+	const ledgerRoot = await workspace();
+	const ledger = await RetrospectiveLedger.open(ledgerRoot);
+	const ledgerPath = join(ledgerRoot, "retrospective-ledger.jsonl");
+	const oldId = "retro-00000000-0000-4000-8000-000000000000";
+	const oldLine = `{"archive_head_hash":"${manifest.head_hash}","body":"雪🙂","entry_id":"${oldId}","kind":"note","run_id":"v1","schema":"retrospective-entry/v1","sequence":0,"supersedes":null}\n`;
+	const entry = await ledger.append({ runId: "v1", archiveHeadHash: manifest.head_hash, kind: "note", body: "雪🙂" }, async () => manifest.head_hash);
+	assert.equal(await readFile(ledgerPath, "utf8"), oldLine.replace(oldId, entry.entry_id));
+	await writeFile(ledgerPath, oldLine);
+	assert.equal(await ledger.identity(), "sha256:086e4ac9df5d80db3359c94efa540649c7bfb58ee9f8fa53abd2b0692e134675");
+	assert.equal((await ledger.list())[0]?.entry_id, oldId);
+});
+
+test("readArchive checks fresh disk bytes and decodes each verified record once", async (t) => {
+	const root = await workspace();
+	const path = join(root, "runs/v1");
+	await mkdir(path, { recursive: true });
+	await writeFile(join(path, "manifest.json"), v1Manifest);
+	const eventsPath = join(path, "events.jsonl");
+	await writeFile(eventsPath, v1Events);
+	const store = await RunArchiveStore.open(root);
+	const parse = t.mock.method(JSON, "parse");
+	assert.equal((await store.readArchive("v1")).length, 2);
+	for (const line of [firstV1Line, settledV1Line]) {
+		assert.equal(parse.mock.calls.filter(call => call.arguments[0] === line).length, 1);
+	}
+	await writeFile(eventsPath, v1Events.trimEnd());
+	await assert.rejects(store.readArchive("v1"), { name: "Error", message: "archive events bytes diverge from the sealed manifest" });
+	assert.equal(await readFile(eventsPath, "utf8"), v1Events.trimEnd());
+});
+
+test("direct v1 verification keeps error precedence and historical line framing", () => {
+	const manifest = JSON.parse(v1Manifest);
+	function rejects(body: string, overrides: object, message: string) {
+		assert.throws(() => verifyArchiveBytes(body, { ...manifest, events_sha256: sha256(body), ...overrides }),
+			(error: unknown) => error instanceof ArchiveIntegrityError && error.message === message);
+	}
+	rejects("invalid", { schema: "other", events_sha256: "" }, "archive manifest schema mismatch");
+	rejects("invalid", { events_sha256: "" }, "archive events bytes diverge from the sealed manifest");
+	rejects(firstV1Line + "\n{\n" + settledV1Line, { record_count: 1 }, "archive line 2 is not valid JSON");
+	rejects(v1Events.replace('"sequence":0', '"sequence":2'), { run_id: "other" }, "archive line 1 sequence 2 != 0");
+	rejects(v1Events.replace('"previous_hash":null', '"previous_hash":"bad"'), { run_id: "other" }, "archive line 1 run identity mismatch");
+	rejects(v1Events.replace('"previous_hash":null', '"previous_hash":"bad"'), {}, "archive line 1 hash chain is broken");
+	rejects(v1Events, { record_count: 3, head_hash: "bad" }, "archive record count 2 diverges from sealed 3");
+	rejects(v1Events, { head_hash: "bad" }, "archive head hash diverges from the sealed manifest");
+	for (const body of [v1Events, v1Events.trimEnd(), "\n" + v1Events]) {
+		assert.equal(verifyArchiveBytes(body, { ...manifest, events_sha256: sha256(body) }), undefined);
+	}
+	assert.equal(verifyArchiveBytes("", { ...manifest, events_sha256: sha256(""), record_count: 0, head_hash: null }), undefined);
+});
+
 // C-MEM-01: for every admitted run the first durable record precedes any
 // Provider exchange or tool effect; identities never collide or repeat.
 test("run.started is durable before the first Provider exchange (normal, provider-failure, tool-failure, cancelled)", async () => {

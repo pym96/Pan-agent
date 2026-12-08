@@ -4,6 +4,7 @@ Memory formats and packaged Runbook bytes are preserved.
 
 - [`run-archive.ts`](run-archive.ts): append-only then sealed Run Archive.
 - [`retrospective-ledger.ts`](retrospective-ledger.ts): post-run ledger.
+- [`serialization.ts`](serialization.ts) encodes archive and ledger JSON and hashes stored bytes.
 - [`runbook.ts`](runbook.ts): versioned Runbook loading/editing.
 
 Each active writer or recoverer holds an exclusive transaction on its own empty

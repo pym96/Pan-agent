@@ -28,6 +28,8 @@ import { lstat, mkdir, open as openFile, readFile, readdir, rename, rm, writeFil
 import { basename, dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
+import { canonicalJson, sha256Hex } from "./serialization.ts";
+
 export const RUN_ARCHIVE_RECORD_SCHEMA = "run-archive-record/v1";
 export const RUN_ARCHIVE_MANIFEST_SCHEMA = "run-archive-manifest/v1";
 
@@ -64,25 +66,6 @@ export interface RunSummaryEntry {
 	readonly recordCount: number;
 }
 
-function canonicalJson(value: unknown): string {
-	return JSON.stringify(sortKeys(value));
-}
-
-function sortKeys(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(sortKeys);
-	if (value !== null && typeof value === "object") {
-		const input = value as Record<string, unknown>;
-		const output: Record<string, unknown> = {};
-		for (const key of Object.keys(input).sort()) output[key] = sortKeys(input[key]);
-		return output;
-	}
-	return value;
-}
-
-function sha256Hex(body: string | Buffer): string {
-	return createHash("sha256").update(body).digest("hex");
-}
-
 function parseLine(line: string, lineNumber: number): ArchiveRecordLine {
 	let parsed: unknown;
 	try {
@@ -108,6 +91,10 @@ function parseLine(line: string, lineNumber: number): ArchiveRecordLine {
 
 /** Verify every line's chain linkage against the file bytes and manifest. */
 export function verifyArchiveBytes(eventsBody: string, manifest: RunArchiveManifest): void {
+	verifyRecords(eventsBody, manifest);
+}
+
+function verifyRecords(eventsBody: string, manifest: RunArchiveManifest, records?: Record<string, unknown>[]): void {
 	if (manifest.schema !== RUN_ARCHIVE_MANIFEST_SCHEMA) {
 		throw new ArchiveIntegrityError("archive manifest schema mismatch");
 	}
@@ -128,6 +115,7 @@ export function verifyArchiveBytes(eventsBody: string, manifest: RunArchiveManif
 			throw new ArchiveIntegrityError(`archive line ${index + 1} hash chain is broken`);
 		}
 		previousHash = `sha256:${sha256Hex(line)}`;
+		records?.push(parsed.record);
 	});
 	if (lines.length !== manifest.record_count) {
 		throw new ArchiveIntegrityError(
@@ -543,10 +531,8 @@ export class RunArchiveStore {
 	async readArchive(runId: string): Promise<Record<string, unknown>[]> {
 		const manifest = await this.readManifest(runId);
 		const eventsBody = await readFile(join(this.root, "runs", runId, "events.jsonl"), "utf8");
-		verifyArchiveBytes(eventsBody, manifest);
-		return eventsBody
-			.split("\n")
-			.filter((line) => line.length > 0)
-			.map((line, index) => parseLine(line, index + 1).record);
+		const records: Record<string, unknown>[] = [];
+		verifyRecords(eventsBody, manifest, records);
+		return records;
 	}
 }

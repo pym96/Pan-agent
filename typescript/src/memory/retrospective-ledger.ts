@@ -11,9 +11,11 @@
  * Verified Project Fact; fact promotion follows verification governance.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+
+import { canonicalJson, sha256Hex } from "./serialization.ts";
 
 export const RETROSPECTIVE_ENTRY_SCHEMA = "retrospective-entry/v1";
 
@@ -28,25 +30,6 @@ export interface RetrospectiveEntry {
 	readonly kind: "note" | "correction";
 	readonly body: string;
 	readonly supersedes: string | null;
-}
-
-function canonicalJson(value: unknown): string {
-	return JSON.stringify(sortKeys(value));
-}
-
-function sortKeys(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(sortKeys);
-	if (value !== null && typeof value === "object") {
-		const input = value as Record<string, unknown>;
-		const output: Record<string, unknown> = {};
-		for (const key of Object.keys(input).sort()) output[key] = sortKeys(input[key]);
-		return output;
-	}
-	return value;
-}
-
-function sha256Hex(body: string): string {
-	return createHash("sha256").update(body, "utf8").digest("hex");
 }
 
 export interface LedgerEntryInput {
