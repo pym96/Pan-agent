@@ -4,13 +4,97 @@ import {PassThrough} from 'node:stream';
 import {mkdtemp,mkdir,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {DailyEditor,graphemes,sourceRows} from '../src/tui/daily-editor.ts';
+import {DailyEditor,graphemes,sourceRows,wrap,width} from '../src/tui/daily-editor.ts';
 import {DailyWorkspace} from '../src/tui/daily-workspace.ts';
-import {createCompactPresentation} from '../src/tui/presentation.ts';
+import {createCompactPresentation,terminalText} from '../src/tui/presentation.ts';
 import type {TuiOptions} from '../src/tui/tui.ts';
 const wait=async(fn:()=>boolean)=>{for(let i=0;i<200;i++){if(fn())return;await new Promise(r=>setTimeout(r,5));}assert.fail('barrier timeout');};
-function fixture(workspace:string){const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode(value:boolean){this.isRaw=value;}}),output=Object.assign(new PassThrough(),{isTTY:true,columns:80,rows:24});output.resume();let admits=0,cancels=0;const presentation=createCompactPresentation();const session={cancel(){cancels++;},runTask(){admits++;return new Promise(()=>{});},close:async()=>{},contextMessageCount:0};const ui=new DailyWorkspace({input,output,workspace,presentation,session,model:'fixture',provider:'fixture'} as unknown as TuiOptions);return {ui,input,output,presentation,session,counts:()=>({admits,cancels})};}
+function fixture(workspace:string){const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode(value:boolean){this.isRaw=value;}}),output=Object.assign(new PassThrough(),{isTTY:true,columns:80,rows:24});output.resume();const sent:string[]=[];let cancels=0;const presentation=createCompactPresentation();const session={cancel(){cancels++;},runTask(text:string){sent.push(text);return new Promise(()=>{});},close:async()=>{},contextMessageCount:0};const ui=new DailyWorkspace({input,output,workspace,presentation,session,model:'fixture',provider:'fixture'} as unknown as TuiOptions);return {ui,input,output,presentation,session,sent,counts:()=>({admits:sent.length,cancels})};}
 test('C-TUI-A02 grapheme editing and 500-line draft remain exact through narrow wrapping',()=>{const e=new DailyEditor();e.insert('中e\u0301👩‍💻\n'+'next\n'.repeat(500));const original=e.text;for(const n of [37,77,117]){const v=e.visual(n);assert.ok(v.lines.length>=501);assert.equal(e.text,original);}e.caret='中e\u0301👩‍💻'.length;e.backspace();assert.ok(e.text.startsWith('中e\u0301\n'));e.move(-1);e.backspace();assert.ok(e.text.startsWith('e\u0301'));assert.deepEqual(graphemes('中e\u0301👩‍💻'),['中','e\u0301','👩‍💻']);});
+test('deleting a separator joins the flag in the composer and preserves the submitted bytes',()=>{
+ const {ui,input,sent}=fixture(tmpdir());
+ ui.start();ui.phase='idle';
+ try {
+  input.write('\x1b[200~🇨X🇳\x1b[201~');
+  input.write('\x1b[D');input.write('\x7f');
+  assert.equal(ui.editor.text,'🇨🇳');assert.equal(ui.editor.caret,4);
+  input.write('\x1b[B');input.write('\x1b[D');
+  assert.equal(ui.editor.caret,0);
+  input.write('a');input.write('\x1b[C');input.write('b');input.write('\r');
+  assert.deepEqual(sent,['a🇨🇳b']);
+ } finally {ui.dispose();}
+});
+
+test('backspace selects the nearest joined boundary, advancing on an exact tie',()=>{
+ const cases:[string,number,string,number][]=[
+  ['👩‍X👩‍👧‍👧',4,'👩‍👩‍👧‍👧',0],
+  ['a\x00\u0301',2,'a\u0301',2],
+  ['\rX\n',2,'\r\n',2],
+  ['abc',0,'abc',0],['a',1,'',0],['',0,'',0],
+ ];
+ for(const [before,offset,after,caret] of cases){
+  const editor=new DailyEditor();editor.text=before;editor.caret=offset;
+  editor.backspace();assert.deepEqual([editor.text,editor.caret],[after,caret]);
+ }
+});
+
+test('draft edits, external replacements, wraps and vertical moves match fresh Unicode projections',()=>{
+ const oracle=new Intl.Segmenter('en',{granularity:'grapheme'});
+ const split=(s:string)=>Array.from(oracle.segment(s),g=>g.segment);
+ const stops=(s:string)=>[...Array.from(oracle.segment(s),g=>g.index),s.length];
+ const visible=(s:string)=>s.split('\n').map(terminalText).join('\n');
+ const nearest=(values:number[],offset:number)=>values.reduce((best,n)=>
+  Math.abs(n-offset)<=Math.abs(best-offset)?n:best);
+ let seed=220;
+ const pick=(n:number)=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return Math.floor(seed/2**32*n);};
+ const chunks=['a','\u0301','\u200d','界','👩','💻','🇨','🇳','\r','\n','\\','\x00','\u0600','\u20e3'];
+ const editor=new DailyEditor();
+ let text='',caret=0;
+ for(let turn=0;turn<1100;turn++){
+  const previous=stops(text),index=previous.indexOf(caret),columns=1+pick(10);
+  const op=pick(12);
+  if(op<5){
+   const insert=chunks[pick(chunks.length)]!;
+   text=text.slice(0,caret)+insert+text.slice(caret);
+   caret=stops(text).find(n=>n>=caret+insert.length)!;
+   editor.insert(insert);
+  }else if(op===5){
+   const start=previous[Math.max(0,index-1)]!;
+   text=text.slice(0,start)+text.slice(caret);caret=nearest(stops(text),start);
+   editor.backspace();
+  }else if(op===6 || op===7){
+   const d=op===6?-1:1;
+   caret=previous[Math.max(0,Math.min(previous.length-1,index+d))]!;
+   editor.move(d);
+  }else if(op===8){
+   // History can assign a different string of the same length and then restore a saved caret.
+   text=Array.from({length:pick(12)},()=>chunks[pick(chunks.length)]!).join('');
+   editor.text=text;caret=nearest(stops(text),pick(text.length+1));editor.caret=caret;
+  }else if(op===9){
+   caret=pick(2)?text.length:0;editor.caret=caret;
+  }else{
+   const positions=[{offset:0,row:0,col:0}];let r=0,c=0,offset=0;
+   for(const g of split(text)){
+    if(g.endsWith('\n')){r++;c=0;}
+    else for(const part of split(terminalText(g))){
+     const cells=width(part);if(c+cells>columns){r++;c=0;}c+=cells;
+    }
+    offset+=g.length;positions.push({offset,row:r+Number(c===columns),col:c===columns?0:c});
+   }
+   const d=op===10?-1:1,current=positions[index]!;
+   const target=positions.filter(p=>p.row===current.row+d);
+   assert.equal(editor.vertical(d,columns),target.length>0);
+   if(target.length)caret=target.reduce((best,p)=>Math.abs(p.col-current.col)<Math.abs(best.col-current.col)?p:best).offset;
+  }
+  assert.equal(editor.text,text);assert.equal(editor.caret,caret);
+  assert.ok(stops(text).includes(editor.caret));
+  const lines=wrap(visible(text),columns),prefix=wrap(visible(text.slice(0,caret)),columns);
+  let row=prefix.length-1,col=split(prefix.at(-1)!).reduce((sum,g)=>sum+width(g),0);
+  if(col===columns){row++;col=0;if(row===lines.length)lines.push('');}
+  assert.deepEqual(editor.visual(columns),{lines,row,col},JSON.stringify({turn,text,caret,columns}));
+ }
+});
+
 test('C-TUI-A02 safe edit, busy Enter, cancellation once and unsupported viewport never admit',()=>{const f=fixture('/tmp');const u=f.ui;u.phase='idle';u.key(undefined,{ctrl:true,name:'v'});u.key('@',{name:'@'});u.key(undefined,{name:'return'});u.key(':exit',{});assert.equal(u.editor.text,'@\n:exit');assert.equal(u.picker,undefined);u.key(undefined,{name:'g',ctrl:true});u.phase='running';u.key(undefined,{name:'return'});u.key(undefined,{ctrl:true,name:'c'});u.key(undefined,{ctrl:true,name:'c'});assert.deepEqual(f.counts(),{admits:0,cancels:1});assert.equal(u.editor.text,'@\n:exit');u.phase='idle';f.output.columns=30;u.key(undefined,{name:'return'});assert.deepEqual(f.counts(),{admits:0,cancels:1});});
 test('C-TUI-A01 selection is inline and stale discovery/capture never overwrites cancelled state',async()=>{const root=await mkdtemp(join(tmpdir(),'wo47-state-'));await mkdir(join(root,'a'));await mkdir(join(root,'b'));await writeFile(join(root,'a/same.txt'),'first');await writeFile(join(root,'b/same.txt'),'second');const {ui}=fixture(root);ui.phase='idle';ui.editor.insert('review ');ui.key('@',{});ui.key(undefined,{name:'g',ctrl:true});assert.equal(ui.editor.text,'review @');await new Promise(r=>setTimeout(r,20));assert.equal(ui.picker,undefined);ui.editor.insert(' ');ui.key('@',{});await wait(()=>!!ui.picker&&!ui.picker.loading);ui.key('a/',{});ui.key(undefined,{name:'tab'});await wait(()=>!ui.picker);assert.equal(ui.selected[0]?.text,'first');assert.equal(ui.entries.length,0);ui.key(undefined,{ctrl:true,name:'p'});assert.ok(ui.overlay?.lines.includes('SHA-256 '+ui.selected[0]!.sha256));ui.key(undefined,{name:'g',ctrl:true});assert.equal(ui.entries.length,0);});
 test('C-TUI-A01 transcript focus selects tool items; overlay keys never admit or edit source',()=>{const f=fixture('/tmp');f.ui.phase='idle';f.ui.entries=[{role:'Tool',text:'read',status:'Returned'},{role:'Tool',text:'bash',status:'Returned'}];f.ui.key(undefined,{name:'tab'});assert.equal(f.ui.focus,'transcript');f.ui.key(undefined,{name:'down'});assert.equal(f.ui.toolCursor,1);f.ui.key(undefined,{name:'down'});assert.equal(f.ui.toolCursor,1);f.ui.key(undefined,{name:'return'});assert.match(f.ui.overlay!.title,/View only/);assert.deepEqual(f.counts(),{admits:0,cancels:0});});
