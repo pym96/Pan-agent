@@ -72,7 +72,7 @@ def main():
         tests = sorted((ROOT/'typescript/test').glob('*.test.ts'))
         if not tests:
             raise RuntimeError('empty TypeScript test collection')
-        tap = run('typescript-tests', ['node', '--experimental-strip-types', '--test', '--test-reporter=tap', *map(str, tests)], ROOT/'typescript', limit=600)
+        tap = run('typescript-tests', ['node', '--import', './test/offline-environment.mjs', '--experimental-strip-types', '--test', '--test-reporter=tap', *map(str, tests)], ROOT/'typescript', limit=600)
         counters = {key: int(value) for key, value in re.findall(r'^# (tests|pass|fail|cancelled|skipped|todo) (\d+)\s*$', tap, re.M)}
         if set(counters) != {'tests','pass','fail','cancelled','skipped','todo'} or counters['tests'] <= 0 or counters['pass'] != counters['tests'] or any(counters[k] for k in ('fail','cancelled','skipped','todo')):
             raise RuntimeError(f'incomplete/nonpassing TAP: {counters}')

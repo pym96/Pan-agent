@@ -44,3 +44,5 @@ Run `npm --prefix typescript run check` from the repository root. Reference rema
 `workspace-trust.test.ts` covers operator reviews, observed narrowing, changed resource identity, scope expiry, cross-workspace use and linked fixtures. The installed OS checks live in `scripts/runtime-ci/workspace-trust.mjs`.
 
 [Public repository overview tests](repository-overview.test.ts) cover task routing, public evidence, unavailable modes, denied DNS and the explicit proxy boundary.
+
+The default suite and current runtime CI preload [a private test HOME](offline-environment.mjs) and [offline effect checks](offline-effects.mjs). The compact CLI, general-agent, DeepSeek composition, configuration and credential-guidance suites also load them on direct file runs. The checks allow local fixture sockets, block external fetch/TCP and the product's Keychain subprocess, and fail the process even when a model adapter handles the error. [The negative canaries](offline-environment.test.ts) exercise each route. To test provider selection, write settings in a fixture-owned home passed to the CLI.

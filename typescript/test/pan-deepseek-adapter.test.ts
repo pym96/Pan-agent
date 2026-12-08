@@ -1,3 +1,4 @@
+import "./offline-environment.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -234,6 +235,8 @@ test("C-PFREE-C101 direct Pan Adapter construction and explicit Native CLI compo
 		"--memory-root", join(root, "memory"),
 		"--kernel", "native",
 	], {
+		home: root,
+		createKimiAdapter: forbiddenFactory,
 		...{ createAdapter: forbiddenFactory },
 		createNativeAdapter(profile) {
 			nativeConstructions += 1;

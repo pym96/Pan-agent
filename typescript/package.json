@@ -8,7 +8,7 @@
   },
   "scripts": {
     "agent": "node --experimental-strip-types src/cli.ts",
-    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test": "node --import ./test/offline-environment.mjs --experimental-strip-types --test test/*.test.ts",
     "conformance": "node --experimental-strip-types --test test/conformance.test.ts test/kernel-conformance.test.ts test/cutover-contract.test.ts",
     "kernel-conformance": "node --experimental-strip-types --test test/kernel-conformance.test.ts",
     "pan-contracts": "node --experimental-strip-types --test test/pan-contracts.test.ts",

@@ -1,3 +1,4 @@
+import "./offline-environment.mjs";
 import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
@@ -35,7 +36,7 @@ test("C-PFREE-D103 Product help and invalid selectors fail before setup; explici
   ] as const) {
    const out = capture();
    const exit = await runCli([...selector, "--workspace", join(dir, "workspace"), "--memory-root", join(dir, "memory")], {
-    output: out.output,
+    home: dir, output: out.output,
     createNativeAdapter() { effects.adapters++; throw new Error("adapter factory forbidden"); },
     createTools() { effects.tools++; throw new Error("tool factory forbidden"); },
     startTui: async () => { effects.tui++; return 0; },
@@ -76,7 +77,7 @@ test("C-PFREE-D102 explicit Native CLI and real TUI complete write/read/verify w
   else if (chunk.endsWith("You > ")) setImmediate(() => input.write(tasks++ === 0 ? "write/read/verify proof.txt\n" : ":exit\n"));
  });
  const code = await runCli(["--kernel", "native", "--trusted-local","--workspace", join(dir,"workspace"), "--memory-root", join(dir,"memory")], {
-  output: out.output, createNativeAdapter: () => adapter,
+  home: dir, output: out.output, createNativeAdapter: () => adapter, createKimiAdapter: () => adapter,
   startTui: (options) => { options.session.setApprovalChannel(async request => ({ requestId: request.requestId, decision: 'allow-once' })); return runTui({...options, input}); },
  });
  assert.equal(code, 0); assert.equal(await readFile(join(dir, "workspace/proof.txt"), "utf8"), "product-isolated\n");

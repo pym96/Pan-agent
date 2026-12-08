@@ -1,3 +1,4 @@
+import "./offline-environment.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -6,6 +7,7 @@ import { tmpdir } from "node:os";
 import { PassThrough } from "node:stream";
 import { createHash } from "node:crypto";
 import { createCompactPresentation, identifierPreview, terminalText, observeSafely } from "../src/tui/presentation.ts";
+import { savePanSettings, type PanSettings } from "../src/config/settings.ts";
 import { runCli } from "../src/cli.ts";
 import { runTui, renderObservation, renderRunSummary, renderArchivedRecord } from "../src/tui/tui.ts";
 import { FauxModelAdapter, FAUX_PENDING_EXCHANGE } from "../src/providers/faux/faux-model-adapter.ts";
@@ -87,12 +89,54 @@ test("C-TUI-01/04 v1.1 cancelled batches preserve distinct live admissions and i
 	} } finally {await rm(root,{recursive:true,force:true});}
 });
 
-async function interactive(script: ConstructorParameters<typeof FauxModelAdapter>[0], drive: (chunk:string,input:PassThrough,adapter:FauxModelAdapter)=>void, factory?: Parameters<typeof runCli>[1]) {
-	const root=await mkdtemp(join(tmpdir(),"wo42-cli-"));await mkdir(join(root,"workspace"));const input=new PassThrough(),output=new PassThrough();output.setEncoding("utf8");let text="";const adapter=new FauxModelAdapter(script);
-	output.on("data",(chunk:string)=>{text+=chunk;drive(chunk,input,adapter);});
-	try {const exit=await runCli(["--kernel","native","--trusted-local","--workspace",join(root,"workspace"),"--memory-root",join(root,"memory")],{output,createNativeAdapter:()=>adapter,startTui:options=>runTui({...options,input}),...factory});return {exit,text,state:adapter.state};}
-	finally {await rm(root,{recursive:true,force:true});}
+async function interactive(
+	script: ConstructorParameters<typeof FauxModelAdapter>[0],
+	drive: (chunk: string, input: PassThrough, adapter: FauxModelAdapter) => void,
+	factory?: Pick<NonNullable<Parameters<typeof runCli>[1]>, "createPresentation">,
+	settings?: PanSettings,
+) {
+	const home = await mkdtemp(join(tmpdir(), "wo42-cli-"));
+	const workspace = join(home, "workspace");
+	const input = new PassThrough();
+	const output = new PassThrough();
+	const adapter = new FauxModelAdapter(script);
+	let text = "";
+	let selectedProvider: string | undefined;
+	output.setEncoding("utf8");
+	output.on("data", (chunk: string) => { text += chunk; drive(chunk, input, adapter); });
+	try {
+		await mkdir(workspace);
+		if (settings) await savePanSettings(settings, home);
+		const exit = await runCli(["--kernel", "native", "--trusted-local", "--workspace", workspace, "--memory-root", join(home, "memory")], {
+			...factory, home, output,
+			createNativeAdapter() { selectedProvider = "deepseek"; return adapter; },
+			createKimiAdapter() { selectedProvider = "kimi-code"; return adapter; },
+			startTui: options => runTui({...options, input}),
+		});
+		return {exit, text, state: adapter.state, selectedProvider};
+	} finally {
+		await rm(home, {recursive: true, force: true});
+	}
 }
+
+test("offline CLI dispatches each saved provider to the scripted exchange", {timeout: 10000}, async () => {
+	const selections = [
+		undefined,
+		{schemaVersion: 1, provider: "deepseek", modelId: "deepseek-v4-flash", thinkingLevel: "high", credentialSource: "keychain"},
+		{schemaVersion: 1, provider: "kimi-code", modelId: "k3-256k", thinkingLevel: "high", credentialSource: "keychain"},
+	] as const;
+	for (const settings of selections) {
+		let prompts = 0;
+		const result = await interactive([response("offline dispatch confirmed")], (chunk, input) => {
+			if (chunk === "You > ") setImmediate(() => input.write(prompts++ ? ":exit\n" : "dispatch fixture\n"));
+		}, undefined, settings);
+		assert.equal(result.exit, 0, result.text);
+		assert.equal(result.selectedProvider, settings?.provider ?? "deepseek");
+		assert.equal(result.state.exchangeCount, 1);
+		assert.match(result.text, /offline dispatch confirmed/);
+		assert.match(result.text, /Completed/);
+	}
+});
 
 test("C-TUI-02 non-TTY busy Enter preserves Chinese/ASCII draft and cursor until a new idle Enter", {timeout:10000}, async () => {
 	let prompts=0,busy=false;
@@ -101,7 +145,7 @@ test("C-TUI-02 non-TTY busy Enter preserves Chinese/ASCII draft and cursor until
 		if(chunk==="You > ") {const n=prompts++;setImmediate(()=>input.write(n===0?"first\n":n===1?"\n":":exit\n"));}
 		if(chunk.includes("Waiting for model")&&!busy){busy=true;setImmediate(()=>input.write("草稿ab\x1b[D中\n\x03"));}
 	});
-	assert.equal(result.state.exchangeCount,2);assert.match(result.text,/Busy — draft retained/);assert.match(result.text,/Cancelled/);
+	assert.equal(result.exit,0);assert.equal(result.state.exchangeCount,2);assert.match(result.text,/Busy — draft retained/);assert.match(result.text,/Cancelled/);
 	assert.deepEqual(result.state.requests.map(request=>request.context.messages.filter(m=>m.role==="user").at(-1)?.content),[[{type:"text",text:"first"}],[{type:"text",text:"草稿a中b"}]]);
 	assert.doesNotMatch(result.text,/\x1b/);
 });
@@ -109,14 +153,14 @@ test("C-TUI-02 non-TTY busy Enter preserves Chinese/ASCII draft and cursor until
 test("C-TUI-02 empty/local commands and pre/post-confirmation Ctrl-C admit no task", {timeout:10000}, async () => {
 	for(const phase of ["before","after","commands"]){let prompts=0;const commands=["\n",":details\n",":unknown\n",":replay ../escape\n",":context\n",":help\n",":runs\n","\x03"];
 		const r=await interactive([], (chunk,input)=>{if(chunk.includes("[y/N]> "))setImmediate(()=>input.write(phase==="before"?"\x03":"y\n"));if(chunk==="You > ")setImmediate(()=>input.write(phase==="after"?"\x03":commands[prompts++]!));});
-		assert.equal(r.state.exchangeCount,0);if(phase==="commands"){assert.match(r.text,/No run selected/);assert.match(r.text,/Unknown command/);assert.match(r.text,/invalid ID/);}
+		assert.equal(r.exit,130,r.text);assert.equal(r.state.exchangeCount,0);if(phase==="commands"){assert.match(r.text,/No run selected/);assert.match(r.text,/Unknown command/);assert.match(r.text,/invalid ID/);}
 	}
 });
 
 test("C-TUI-03 CLI catches synchronous projector failure without archive failure or cancelled execution", {timeout:10000}, async () => {
 	let prompts=0;
 	const r=await interactive([response("fault survived")],(chunk,input)=>{if(chunk.includes("[y/N]> "))setImmediate(()=>input.write("y\n"));if(chunk==="You > ")setImmediate(()=>input.write(prompts++?":exit\n":"one\n"));},{createPresentation:write=>({...createCompactPresentation(write),observe(){throw new Error("projector fault\x1b[2J");}})});
-	assert.match(r.text,/Display error \(execution continues\)/);assert.match(r.text,/fault survived/);assert.match(r.text,/Completed/);assert.doesNotMatch(r.text,/archive_append_error|\x1b/);assert.equal(r.state.exchangeCount,1);
+	assert.equal(r.exit,0);assert.match(r.text,/Display error \(execution continues\)/);assert.match(r.text,/fault survived/);assert.match(r.text,/Completed/);assert.doesNotMatch(r.text,/archive_append_error|\x1b/);assert.equal(r.state.exchangeCount,1);
 });
 
 test("C-TUI-05 banner and validation diagnostics safely display hostile allowed fields", async () => {
