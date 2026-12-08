@@ -1,16 +1,18 @@
 /** #53 Pan-owned Kimi Code ModelAdapter: canonical Context in, one assembled canonical outcome out.
  *  OpenAI-compatible streaming chat completions on the frozen official endpoint.
  *  Legacy remains stateless; K3 continuation is private and exact-message-bound. No raw error detail. */
-import { validateAgentToolDefinitions, type AgentToolDefinition } from "../../protocol/agent-tool.ts";
+import {
+	appendToolCall, completeToolCalls, encodeToolDefinitions, isRecord, observeIdentity,
+	readBodyBytes, readSseEvents, type IdentityAccumulator, type WireRecord, type WireToolCallAccumulator,
+} from "../chat-completion-wire.ts";
+import { validateAgentToolDefinitions } from "../../protocol/agent-tool.ts";
 import {
 	CanonicalProtocolError,
 	UNAVAILABLE,
-	assertJsonObject,
 	validateCanonicalContext,
 	validateModelOutcome,
 	type AssistantMessage,
 	type Availability,
-	type JsonObject,
 	type JsonValue,
 	type Message,
 	type ModelFailure,
@@ -48,23 +50,6 @@ export const KIMI_HTTP_FAILURE_TABLE = Object.freeze({
 
 import { newKimiStructure, observeReasoning, type KimiStructure } from "./kimi-structure.ts";
 
-type WireRecord = Record<string, unknown>;
-
-interface WireToolCallAccumulator {
-	readonly index: number;
-	id: string;
-	type?: "function";
-	name: string;
-	arguments: string;
-}
-
-interface IdentityAccumulator {
-	id?: string;
-	model?: string;
-	fingerprint?: string;
-	created?: number;
-}
-
 class KimiProtocolError extends Error {
 	readonly code: string;
 
@@ -75,12 +60,12 @@ class KimiProtocolError extends Error {
 	}
 }
 
-function isRecord(value: unknown): value is WireRecord {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function protocol(code: string): never {
 	throw new KimiProtocolError(code);
+}
+
+function rejectWireField(detail: string): never {
+	return protocol(`kimi_${detail}`);
 }
 
 function reported(value: string | undefined): Availability<string> {
@@ -128,17 +113,6 @@ function encodeSingleText(
 	const text = content.filter((item): item is { readonly type: "text"; readonly text: string } => item.type === "text");
 	if (text.length !== 1) protocol(code);
 	return text[0]?.text ?? "";
-}
-
-function encodeToolDefinitions(tools: readonly AgentToolDefinition[]): WireRecord[] {
-	return tools.map((tool) => ({
-		type: "function",
-		function: {
-			name: tool.name,
-			description: tool.description,
-			parameters: tool.parameters,
-		},
-	}));
 }
 
 function encodeAssistant(message: AssistantMessage, reasoning?: string): WireRecord {
@@ -201,123 +175,11 @@ function buildRequest(profile: KimiProfile, request: ModelExchangeRequest, conti
 	};
 }
 
-async function readBodyBytes(body: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
-	const chunks: Uint8Array[] = [];
-	let size = 0;
-	for await (const chunk of body) {
-		if (!(chunk instanceof Uint8Array)) protocol("kimi_transport_chunk_invalid");
-		chunks.push(chunk);
-		size += chunk.byteLength;
-	}
-	const combined = new Uint8Array(size);
-	let offset = 0;
-	for (const chunk of chunks) {
-		combined.set(chunk, offset);
-		offset += chunk.byteLength;
-	}
-	return combined;
-}
-
-async function* readSseEvents(body: AsyncIterable<Uint8Array>): AsyncIterable<string> {
-	const decoder = new TextDecoder("utf-8", { fatal: true });
-	let buffer = "";
-	let dataLines: string[] = [];
-	const events: string[] = [];
-	const processLine = (rawLine: string): void => {
-		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-		if (line.length === 0) {
-			if (dataLines.length > 0) events.push(dataLines.join("\n"));
-			dataLines = [];
-			return;
-		}
-		if (line.startsWith(":")) return;
-		if (!line.startsWith("data:")) protocol("kimi_sse_field_unsupported");
-		const value = line.slice(5);
-		dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
-	};
-	for await (const chunk of body) {
-		if (!(chunk instanceof Uint8Array)) protocol("kimi_transport_chunk_invalid");
-		try {
-			buffer += decoder.decode(chunk, { stream: true });
-		} catch {
-			protocol("kimi_sse_invalid_utf8");
-		}
-		let newline = buffer.indexOf("\n");
-		while (newline !== -1) {
-			processLine(buffer.slice(0, newline));
-			buffer = buffer.slice(newline + 1);
-			while (events.length) yield events.shift()!;
-			newline = buffer.indexOf("\n");
-		}
-	}
-	try {
-		buffer += decoder.decode();
-	} catch {
-		protocol("kimi_sse_invalid_utf8");
-	}
-	if (buffer.length > 0) processLine(buffer);
-	if (dataLines.length > 0) events.push(dataLines.join("\n"));
-	for (const event of events) yield event;
-}
-
-function observeIdentity(accumulator: IdentityAccumulator, envelope: WireRecord): void {
-	const fields = [
-		["id", "id"],
-		["model", "model"],
-		["system_fingerprint", "fingerprint"],
-	] as const;
-	for (const [wireName, localName] of fields) {
-		const value = envelope[wireName];
-		if (value === undefined || value === null) continue;
-		if (typeof value !== "string" || value.length === 0) protocol(`kimi_${wireName}_invalid`);
-		const prior = accumulator[localName];
-		if (prior !== undefined && prior !== value) protocol(`kimi_${wireName}_inconsistent`);
-		accumulator[localName] = value;
-	}
-	const created = envelope.created;
-	if (created === undefined || created === null) return;
-	if (typeof created !== "number" || !Number.isInteger(created) || created < 0) protocol("kimi_created_invalid");
-	if (accumulator.created !== undefined && accumulator.created !== created) protocol("kimi_created_inconsistent");
-	accumulator.created = created;
-}
-
 function appendOptionalString(target: { value: string; observed: boolean }, value: unknown, code: string): void {
 	if (value === undefined || value === null) return;
 	if (typeof value !== "string") protocol(code);
 	target.observed = true;
 	target.value += value;
-}
-
-function appendToolCall(accumulators: Map<number, WireToolCallAccumulator>, raw: unknown): void {
-	if (!isRecord(raw)) protocol("kimi_tool_call_delta_invalid");
-	const index = raw.index;
-	if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
-		protocol("kimi_tool_call_index_invalid");
-	}
-	const accumulator = accumulators.get(index) ?? { index, id: "", name: "", arguments: "" };
-	const id = raw.id;
-	if (id !== undefined && id !== null) {
-		if (typeof id !== "string") protocol("kimi_tool_call_id_invalid");
-		accumulator.id += id;
-	}
-	const type = raw.type;
-	if (type !== undefined && type !== null) {
-		if (type !== "function") protocol("kimi_tool_call_type_invalid");
-		accumulator.type = "function";
-	}
-	const fn = raw.function;
-	if (fn !== undefined && fn !== null) {
-		if (!isRecord(fn)) protocol("kimi_tool_call_function_invalid");
-		if (fn.name !== undefined && fn.name !== null) {
-			if (typeof fn.name !== "string") protocol("kimi_tool_call_name_invalid");
-			accumulator.name += fn.name;
-		}
-		if (fn.arguments !== undefined && fn.arguments !== null) {
-			if (typeof fn.arguments !== "string") protocol("kimi_tool_call_arguments_invalid");
-			accumulator.arguments += fn.arguments;
-		}
-	}
-	accumulators.set(index, accumulator);
 }
 
 /** Usage is optional on this path: a missing or absent usage object stays unavailable, never fabricated. */
@@ -342,32 +204,8 @@ function parseUsage(raw: unknown): Usage {
 	};
 }
 
-function completeToolCalls(accumulators: Map<number, WireToolCallAccumulator>): ToolCall[] {
-	const ordered = [...accumulators.values()].sort((left, right) => left.index - right.index);
-	for (let index = 0; index < ordered.length; index += 1) {
-		if (ordered[index]?.index !== index) protocol("kimi_tool_call_index_gap");
-	}
-	return ordered.map((item) => {
-		if (!item.id || item.type !== "function" || !item.name || !item.arguments) {
-			protocol("kimi_tool_call_incomplete");
-		}
-		let argumentsValue: unknown;
-		try {
-			argumentsValue = JSON.parse(item.arguments);
-		} catch {
-			protocol("kimi_tool_call_arguments_json_invalid");
-		}
-		try {
-			assertJsonObject(argumentsValue, "kimi_tool_call.arguments");
-		} catch {
-			protocol("kimi_tool_call_arguments_object_required");
-		}
-		return { type: "tool_call", id: item.id, name: item.name, arguments: argumentsValue as JsonObject };
-	});
-}
-
 async function assembleSuccessfulResponse(response: KimiTransportResponse, request: ModelExchangeRequest, k3: boolean, structure: KimiStructure): Promise<{ outcome: ModelOutcome; reasoning?: string }> {
-	const events = readSseEvents(abortableKimiBody(response.body, request.signal));
+	const events = readSseEvents(rejectWireField, abortableKimiBody(response.body, request.signal));
 	const identity = {} as IdentityAccumulator;
 	const content = { value: "", observed: false };
 	const reasoning = { value: "", observed: false };
@@ -397,7 +235,7 @@ async function assembleSuccessfulResponse(response: KimiTransportResponse, reque
 			protocol("kimi_sse_envelope_invalid");
 		}
 		if (decoded.usage !== undefined && decoded.usage !== null) structure.usagePresent++;
-		observeIdentity(identity, decoded);
+		observeIdentity(rejectWireField, identity, decoded);
 		const choices = decoded.choices;
         if (k3 && finishReason !== undefined) {
             if (usageTail || !Array.isArray(choices) || choices.length !== 0 || decoded.usage == null) protocol("kimi_sse_data_after_terminal");
@@ -422,7 +260,7 @@ async function assembleSuccessfulResponse(response: KimiTransportResponse, reque
         else if (delta.reasoning_content !== undefined && delta.reasoning_content !== null) protocol("kimi_reasoning_field_unsupported");
 		if (delta.tool_calls !== undefined && delta.tool_calls !== null) {
 			if (!Array.isArray(delta.tool_calls)) protocol("kimi_sse_tool_calls_invalid");
-			for (const rawCall of delta.tool_calls) { structure.toolFragments++; appendToolCall(calls, rawCall); structure.assembledTools=calls.size; }
+			for (const rawCall of delta.tool_calls) { structure.toolFragments++; appendToolCall(rejectWireField, calls, rawCall); structure.assembledTools=calls.size; }
 		}
 		const rawFinish = choice.finish_reason;
 		if (rawFinish !== undefined && rawFinish !== null) {
@@ -442,7 +280,7 @@ async function assembleSuccessfulResponse(response: KimiTransportResponse, reque
 	if (finishReason === "content_filter") {
 		return { outcome: failure("provider", "kimi_content_filtered", false, responseIdentity, usage) };
 	}
-	structure.stage="tools"; const toolCalls = completeToolCalls(calls); structure.completeTools=toolCalls.length;
+	structure.stage="tools"; const toolCalls = completeToolCalls(rejectWireField, calls); structure.completeTools=toolCalls.length;
 	// Kimi/Kosong chat completions admits tools independently of optional reasoning.
 	// Missing/null remains absent; observed strings (including empty) round-trip privately.
 	if (finishReason === "tool_calls" && toolCalls.length === 0) protocol("kimi_tool_calls_missing");
@@ -473,7 +311,7 @@ async function classifyHttpFailure(response: KimiTransportResponse, signal: Abor
         return failure(mapped.category, mapped.detail, false);
     }
 	try {
-		const bytes = await readBodyBytes(abortableKimiBody(response.body, signal));
+		const bytes = await readBodyBytes(rejectWireField, abortableKimiBody(response.body, signal));
         if (diagnostics) {
             // Only recognized machine codes leave this scope; never provider text.
             try {

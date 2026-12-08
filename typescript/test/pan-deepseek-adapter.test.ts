@@ -28,6 +28,7 @@ import {
 	DEEPSEEK_OFFICIAL_CONTRACT,
 	PanDeepSeekModelAdapter,
 } from "../src/providers/deepseek/pan-deepseek-model-adapter.ts";
+import { PanKimiModelAdapter } from "../src/providers/kimi/pan-kimi-model-adapter.ts";
 import { createPanTrustedLocalTools } from "../src/tools/pan-trusted-local-tools.ts";
 import { RunArchiveStore } from "../src/memory/run-archive.ts";
 import { GeneralAgentSession, type SessionObservation } from "../src/runtime/session.ts";
@@ -416,6 +417,35 @@ test("C-PFREE-C103 every valid SSE fixture is byte-split invariant", async () =>
 			const outcome = await new PanDeepSeekModelAdapter(undefined, { transport: splitTransport })
 				.exchange(request(new AbortController().signal));
 			assert.deepEqual(outcome, baseline, `${name} byte boundary ${boundary}`);
+		}
+	}
+});
+
+test("both chat adapters decode split CRLF data lines and preserve provider-specific error details", async () => {
+	const content = "分块🪶";
+	const multiline = terminalSse({ content }).replaceAll(',"choices":', ',\ndata: "choices":').replaceAll("\n", "\r\n");
+	const bytes = encoder.encode(multiline.trimEnd());
+	const chunks = Array.from(bytes, byte => Uint8Array.of(byte));
+	for (const [prefix, Adapter] of [["deepseek", PanDeepSeekModelAdapter], ["kimi", PanKimiModelAdapter]] as const) {
+		const controller = new AbortController();
+		const transport = new ScriptedTransport([response(200, chunks)]);
+		const progress: string[] = [];
+		const outcome = await new Adapter(undefined, { transport }).exchange({
+			...request(controller.signal),
+			onProgress: delta => progress.push(delta.text),
+		});
+		assert.equal(outcome.kind, "response");
+		assert.equal(outcome.stopReason, "stop");
+		assert.deepEqual(outcome.message.content, [{ type: "text", text: content }]);
+		assert.deepEqual(progress, [content]);
+
+		for (const [input, detail] of [
+			[[encoder.encode("id: 1\r\n")], "sse_field_unsupported"],
+			[[encoder.encode("data: "), Uint8Array.of(0xe4)], "sse_invalid_utf8"],
+		] as const) {
+			const transport = new ScriptedTransport([response(200, input)]);
+			const failure = await new Adapter(undefined, { transport }).exchange(request(controller.signal));
+			assertFailure(failure, "protocol", `${prefix}_${detail}`);
 		}
 	}
 });

@@ -1,14 +1,16 @@
+import {
+	appendToolCall, completeToolCalls, encodeToolDefinitions, isRecord, observeIdentity,
+	readBodyBytes, readSseEvents, type IdentityAccumulator, type WireRecord, type WireToolCallAccumulator,
+} from "../chat-completion-wire.ts";
 import { abortableBody } from "./abortable-body.ts";
-import { validateAgentToolDefinitions, type AgentToolDefinition } from "../../protocol/agent-tool.ts";
+import { validateAgentToolDefinitions } from "../../protocol/agent-tool.ts";
 import {
 	CanonicalProtocolError,
 	UNAVAILABLE,
-	assertJsonObject,
 	validateCanonicalContext,
 	validateModelOutcome,
 	type AssistantMessage,
 	type Availability,
-	type JsonObject,
 	type JsonValue,
 	type Message,
 	type ModelFailure,
@@ -68,23 +70,6 @@ export const DEEPSEEK_HTTP_FAILURE_TABLE = Object.freeze({
 	503: { category: "provider", retryable: true, detail: "deepseek_http_503" },
 } satisfies Readonly<Record<number, { category: ModelFailureCategory; retryable: boolean; detail: string }>>);
 
-type WireRecord = Record<string, unknown>;
-
-interface WireToolCallAccumulator {
-	readonly index: number;
-	id: string;
-	type?: "function";
-	name: string;
-	arguments: string;
-}
-
-interface IdentityAccumulator {
-	id?: string;
-	model?: string;
-	fingerprint?: string;
-	created?: number;
-}
-
 interface AssembledResponse {
 	readonly outcome: ModelResponse | ModelFailure;
 	readonly reasoningObserved: boolean;
@@ -113,12 +98,12 @@ class DeepSeekProtocolError extends Error {
 	}
 }
 
-function isRecord(value: unknown): value is WireRecord {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function protocol(code: string): never {
 	throw new DeepSeekProtocolError(code);
+}
+
+function rejectWireField(detail: string): never {
+	return protocol(`deepseek_${detail}`);
 }
 
 function stableJson(value: JsonValue): string {
@@ -177,17 +162,6 @@ function encodeSingleText(
 	const text = content.filter((item): item is { readonly type: "text"; readonly text: string } => item.type === "text");
 	if (text.length !== 1) protocol(code);
 	return text[0]?.text ?? "";
-}
-
-function encodeToolDefinitions(tools: readonly AgentToolDefinition[]): WireRecord[] {
-	return tools.map((tool) => ({
-		type: "function",
-		function: {
-			name: tool.name,
-			description: tool.description,
-			parameters: tool.parameters,
-		},
-	}));
 }
 
 function encodeAssistant(
@@ -270,126 +244,11 @@ function buildRequest(
 	};
 }
 
-async function readBodyBytes(body: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
-	const chunks: Uint8Array[] = [];
-	let size = 0;
-	for await (const chunk of body) {
-		if (!(chunk instanceof Uint8Array)) protocol("deepseek_transport_chunk_invalid");
-		chunks.push(chunk);
-		size += chunk.byteLength;
-	}
-	const combined = new Uint8Array(size);
-	let offset = 0;
-	for (const chunk of chunks) {
-		combined.set(chunk, offset);
-		offset += chunk.byteLength;
-	}
-	return combined;
-}
-
-async function* readSseEvents(body: AsyncIterable<Uint8Array>): AsyncIterable<string> {
-	const decoder = new TextDecoder("utf-8", { fatal: true });
-	let buffer = "";
-	let dataLines: string[] = [];
-	const events: string[] = [];
-	const processLine = (rawLine: string): void => {
-		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-		if (line.length === 0) {
-			if (dataLines.length > 0) events.push(dataLines.join("\n"));
-			dataLines = [];
-			return;
-		}
-		if (line.startsWith(":")) return;
-		if (!line.startsWith("data:")) protocol("deepseek_sse_field_unsupported");
-		const value = line.slice(5);
-		dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
-	};
-	for await (const chunk of body) {
-		if (!(chunk instanceof Uint8Array)) protocol("deepseek_transport_chunk_invalid");
-		try {
-			buffer += decoder.decode(chunk, { stream: true });
-		} catch {
-			protocol("deepseek_sse_invalid_utf8");
-		}
-		let newline = buffer.indexOf("\n");
-		while (newline !== -1) {
-			processLine(buffer.slice(0, newline));
-			buffer = buffer.slice(newline + 1);
-			while (events.length) yield events.shift()!;
-			newline = buffer.indexOf("\n");
-		}
-	}
-	try {
-		buffer += decoder.decode();
-	} catch {
-		protocol("deepseek_sse_invalid_utf8");
-	}
-	if (buffer.length > 0) processLine(buffer);
-	if (dataLines.length > 0) events.push(dataLines.join("\n"));
-	for (const event of events) yield event;
-}
-
-function observeIdentity(accumulator: IdentityAccumulator, envelope: WireRecord): void {
-	const fields = [
-		["id", "id"],
-		["model", "model"],
-		["system_fingerprint", "fingerprint"],
-	] as const;
-	for (const [wireName, localName] of fields) {
-		const value = envelope[wireName];
-		if (value === undefined || value === null) continue;
-		if (typeof value !== "string" || value.length === 0) protocol(`deepseek_${wireName}_invalid`);
-		const prior = accumulator[localName];
-		if (prior !== undefined && prior !== value) protocol(`deepseek_${wireName}_inconsistent`);
-		accumulator[localName] = value;
-	}
-	const created = envelope.created;
-	if (created === undefined || created === null) return;
-	if (typeof created !== "number" || !Number.isInteger(created) || created < 0) protocol("deepseek_created_invalid");
-	if (accumulator.created !== undefined && accumulator.created !== created) protocol("deepseek_created_inconsistent");
-	accumulator.created = created;
-}
-
 function appendOptionalString(target: { value: string; observed: boolean }, value: unknown, code: string): void {
 	if (value === undefined || value === null) return;
 	if (typeof value !== "string") protocol(code);
 	target.observed = true;
 	target.value += value;
-}
-
-function appendToolCall(
-	accumulators: Map<number, WireToolCallAccumulator>,
-	raw: unknown,
-): void {
-	if (!isRecord(raw)) protocol("deepseek_tool_call_delta_invalid");
-	const index = raw.index;
-	if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
-		protocol("deepseek_tool_call_index_invalid");
-	}
-	const accumulator = accumulators.get(index) ?? { index, id: "", name: "", arguments: "" };
-	const id = raw.id;
-	if (id !== undefined && id !== null) {
-		if (typeof id !== "string") protocol("deepseek_tool_call_id_invalid");
-		accumulator.id += id;
-	}
-	const type = raw.type;
-	if (type !== undefined && type !== null) {
-		if (type !== "function") protocol("deepseek_tool_call_type_invalid");
-		accumulator.type = "function";
-	}
-	const fn = raw.function;
-	if (fn !== undefined && fn !== null) {
-		if (!isRecord(fn)) protocol("deepseek_tool_call_function_invalid");
-		if (fn.name !== undefined && fn.name !== null) {
-			if (typeof fn.name !== "string") protocol("deepseek_tool_call_name_invalid");
-			accumulator.name += fn.name;
-		}
-		if (fn.arguments !== undefined && fn.arguments !== null) {
-			if (typeof fn.arguments !== "string") protocol("deepseek_tool_call_arguments_invalid");
-			accumulator.arguments += fn.arguments;
-		}
-	}
-	accumulators.set(index, accumulator);
 }
 
 function parseUsage(raw: unknown): Usage {
@@ -425,32 +284,8 @@ function parseUsage(raw: unknown): Usage {
 	};
 }
 
-function completeToolCalls(accumulators: Map<number, WireToolCallAccumulator>): ToolCall[] {
-	const ordered = [...accumulators.values()].sort((left, right) => left.index - right.index);
-	for (let index = 0; index < ordered.length; index += 1) {
-		if (ordered[index]?.index !== index) protocol("deepseek_tool_call_index_gap");
-	}
-	return ordered.map((item) => {
-		if (!item.id || item.type !== "function" || !item.name || !item.arguments) {
-			protocol("deepseek_tool_call_incomplete");
-		}
-		let argumentsValue: unknown;
-		try {
-			argumentsValue = JSON.parse(item.arguments);
-		} catch {
-			protocol("deepseek_tool_call_arguments_json_invalid");
-		}
-		try {
-			assertJsonObject(argumentsValue, "deepseek_tool_call.arguments");
-		} catch {
-			protocol("deepseek_tool_call_arguments_object_required");
-		}
-		return { type: "tool_call", id: item.id, name: item.name, arguments: argumentsValue };
-	});
-}
-
 async function assembleSuccessfulResponse(response: DeepSeekTransportResponse, request: ModelExchangeRequest): Promise<AssembledResponse> {
-	const events = readSseEvents(abortableBody(response.body, request.signal));
+	const events = readSseEvents(rejectWireField, abortableBody(response.body, request.signal));
 	const identity = {} as IdentityAccumulator;
 	const content = { value: "", observed: false };
 	const reasoning = { value: "", observed: false };
@@ -476,7 +311,7 @@ async function assembleSuccessfulResponse(response: DeepSeekTransportResponse, r
 		if (!isRecord(decoded) || decoded.object !== "chat.completion.chunk") {
 			protocol("deepseek_sse_envelope_invalid");
 		}
-		observeIdentity(identity, decoded);
+		observeIdentity(rejectWireField, identity, decoded);
 		const choices = decoded.choices;
 		if (!Array.isArray(choices) || choices.length !== 1 || !isRecord(choices[0])) {
 			protocol("deepseek_sse_choices_invalid");
@@ -494,7 +329,7 @@ async function assembleSuccessfulResponse(response: DeepSeekTransportResponse, r
 		appendOptionalString(reasoning, delta.reasoning_content, "deepseek_sse_reasoning_invalid");
 		if (delta.tool_calls !== undefined && delta.tool_calls !== null) {
 			if (!Array.isArray(delta.tool_calls)) protocol("deepseek_sse_tool_calls_invalid");
-			for (const rawCall of delta.tool_calls) appendToolCall(calls, rawCall);
+			for (const rawCall of delta.tool_calls) appendToolCall(rejectWireField, calls, rawCall);
 		}
 		const rawFinish = choice.finish_reason;
 		if (rawFinish !== undefined && rawFinish !== null) {
@@ -525,7 +360,7 @@ async function assembleSuccessfulResponse(response: DeepSeekTransportResponse, r
 			reasoning: reasoning.value,
 		};
 	}
-	const toolCalls = completeToolCalls(calls);
+	const toolCalls = completeToolCalls(rejectWireField, calls);
 	if (finishReason === "tool_calls" && toolCalls.length === 0) protocol("deepseek_tool_calls_missing");
 	if (finishReason !== "tool_calls" && toolCalls.length > 0) protocol("deepseek_partial_tool_call_not_admitted");
 	if (finishReason === "stop" && (!content.observed || content.value.length === 0)) {
@@ -553,7 +388,7 @@ async function classifyHttpFailure(response: DeepSeekTransportResponse, signal: 
 	let contextCode: string | undefined;
 	let bytes: Uint8Array;
 	try {
-		bytes = await readBodyBytes(abortableBody(response.body, signal));
+		bytes = await readBodyBytes(rejectWireField, abortableBody(response.body, signal));
 	} catch (error) {
 		if (isAbort(error, signal)) throw error;
 		throw error;
