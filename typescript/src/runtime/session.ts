@@ -237,21 +237,25 @@ export class GeneralAgentSession {
 		} catch (error) {
 			await boundary?.stop("task_failed");
 			await this.settleArchive("failed", `kernel_error: ${error instanceof Error ? error.message : String(error)}`);
-			this.activeWriter = undefined;
 			throw error;
 		}
 		await boundary?.stop("task_settled");
 		if (this.archiveError) {
 			await this.settleArchive("failed", "archive_append_error");
-			this.activeWriter = undefined;
 			throw this.archiveError instanceof Error ? this.archiveError : new Error(`archive append failed: ${String(this.archiveError)}`);
 		}
 
 		await this.emit({ type: "run.terminal", runId: writer.runId, status: outcome.status, reason: outcome.reason });
 		const sealed = await this.settleArchive(archiveStateFor(outcome.status), outcome.reason);
-		this.activeWriter = undefined;
 		return { runId: writer.runId, ...outcome, archiveSealed: sealed !== undefined };
-		} finally { this.repositoryController = undefined; this.admitting = false; this.finishAdmission?.(); this.finishAdmission = undefined; }
+		} finally {
+			await this.activeWriter?.close();
+			this.activeWriter = undefined;
+			this.repositoryController = undefined;
+			this.admitting = false;
+			this.finishAdmission?.();
+			this.finishAdmission = undefined;
+		}
 	}
 
 	cancel(): void { if(this.admitting)this.admissionCancelled = true; this.repositoryController?.abort(); this.kernel.cancel(); this.executionBoundary?.cancel(); }

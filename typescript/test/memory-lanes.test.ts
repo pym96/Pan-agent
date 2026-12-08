@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import type { TestContext } from "node:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,10 +15,12 @@ import type { Message } from "../src/protocol/canonical-protocol.ts";
 import { runCli } from "../src/cli.ts";
 import type { ModelAdapter } from "../src/protocol/model-adapter-contract.ts";
 import {
+	ArchiveBusyError,
 	ArchiveIdentityError,
 	ArchiveIntegrityError,
 	ArchiveSealedError,
 	RunArchiveStore,
+	RunArchiveWriter,
 	verifyArchiveBytes,
 } from "../src/memory/run-archive.ts";
 import { LedgerReferenceError, RetrospectiveLedger } from "../src/memory/retrospective-ledger.ts";
@@ -201,66 +206,196 @@ test("cancelled and tool-failure runs are durably archived and sealed", async ()
 	}
 });
 
-// C-MEM-02: interrupted runs keep a causal prefix, gain a distinct
-// interrupted settlement, and never reuse identity.
-test("interruption between appends, mid-write, and after cancellation settles as interrupted with a causal prefix", async () => {
-	const directory = await workspace();
-	const root = join(directory, "memory");
+// Each process has its own module state and SQLite connection. IPC holds a
+// child at an explicit filesystem/record boundary until the parent releases it.
+function archiveProcess(t: TestContext, root: string, body: string) {
+	const script = `
+		import { once } from "node:events";
+		import fs from "node:fs/promises";
+		import { syncBuiltinESMExports } from "node:module";
+		import { join } from "node:path";
+		import { RunArchiveStore } from ${JSON.stringify(new URL("../src/memory/run-archive.ts", import.meta.url).href)};
+		const root = process.argv[1];
+		const pause = async () => {
+			const next = once(process, "message");
+			process.send("ready");
+			await next;
+		};
+		${body}
+	`;
+	const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script, root],
+		{ stdio: ["ignore", "inherit", "inherit", "ipc"] });
+	const exit = once(child, "exit");
+	t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+	return {
+		ready: Promise.race([once(child, "message"), exit.then(() => { throw Error("child exited before rendezvous"); })]),
+		go: () => child.send("continue"),
+		kill: () => child.kill("SIGKILL"),
+		exit,
+	};
+}
 
-	// (a) interruption between two event appends
-	let store = await RunArchiveStore.open(root);
-	const writerA = await store.beginRun("run-interrupted-between-appends");
-	await writerA.append({ type: "run.started", runId: writerA.runId, task: "crash between appends" });
-	await writerA.append({ type: "model.turn_started", runId: writerA.runId, turn: 1 });
+test("opening a second store during run-directory creation preserves both live runs", { timeout: 20000 }, async (t) => {
+	const root = join(await workspace(), "memory");
+	const a = archiveProcess(t, root, `
+		const store = await RunArchiveStore.open(root);
+		const mkdir = fs.mkdir;
+		fs.mkdir = async (...args) => {
+			const result = await mkdir(...args);
+			if (args[0] === join(root, "runs", "first")) await pause();
+			return result;
+		};
+		syncBuiltinESMExports();
+		const writer = await store.beginRun("first");
+		await writer.append({ type: "first.message" });
+		await writer.settle("terminal", "first complete");
+	`);
+	await a.ready;
+	const alias = root + "-alias";
+	await symlink(root, alias);
+	const store = await RunArchiveStore.open(alias);
+	await assert.rejects(store.recoverRun("first"), ArchiveBusyError);
+	const directory = join(root, "runs", "first");
+	assert.throws(() => RunArchiveWriter.resume("first", join(directory, "events.jsonl"), join(directory, "manifest.json"), 0, null), ArchiveBusyError);
+	await assert.rejects(store.beginRun("first"), ArchiveIdentityError);
+	const writer = await store.beginRun("second");
+	await Promise.all([writer.append({ type: "second.message" }), writer.settle("terminal", "second complete")]);
+	a.go();
+	assert.deepEqual(await a.exit, [0, null]);
+	for (const id of ["first", "second"]) {
+		assert.deepEqual((await store.readArchive(id)).map(record => record.type), [id + ".message", "run.settled"]);
+		assert.equal((await store.readManifest(id)).settled_reason, id + " complete");
+	}
+});
 
-	// (b) interruption during a single record write (torn tail)
-	const writerB = await store.beginRun("run-interrupted-mid-write");
-	await writerB.append({ type: "run.started", runId: writerB.runId, task: "crash mid write" });
-	const eventsB = join(root, "runs", writerB.runId, "events.jsonl");
-	const handle = await (await import("node:fs/promises")).open(eventsB, "a");
+// C-MEM-02: real process death before any event, after durable records, after
+// cancellation and with an incomplete multibyte tail. Two independent openers
+// contend for recovery; subsequent opens must reproduce the same verified bytes.
+test("concurrent recovery after writer death preserves exact prefixes and accounts for torn bytes", { timeout: 20000 }, async (t) => {
+	const root = join(await workspace(), "memory");
+	const writer = archiveProcess(t, root, `
+		const store = await RunArchiveStore.open(root);
+		for (const id of ["empty", "between", "torn", "cancel"]) {
+			const writer = await store.beginRun(id);
+			if (id !== "empty") await writer.append({ type: "run.started" });
+			if (id === "between") await writer.append({ type: "model.turn_started" });
+			if (id === "cancel") await writer.append({ type: "run.cancellation_requested" });
+			if (id === "torn") await fs.appendFile(join(root, "runs", id, "events.jsonl"), Buffer.from([123, 34, 0xe7, 0x95]));
+		}
+		await pause();
+	`);
+	await writer.ready;
+	const ids = ["empty", "between", "torn", "cancel"];
+	const file = (id: string) => join(root, "runs", id, "events.jsonl");
+	const prefix = new Map(await Promise.all(ids.map(async id => {
+		const bytes = id === "empty" ? Buffer.alloc(0) : await readFile(file(id));
+		return [id, id === "torn" ? bytes.subarray(0, -4) : bytes] as const;
+	})));
+	writer.kill();
+	assert.deepEqual(await writer.exit, [null, "SIGKILL"]);
+	const recoverers = [0, 1].map(() => archiveProcess(t, root, "await pause(); await RunArchiveStore.open(root);"));
+	await Promise.all(recoverers.map(child => child.ready));
+	recoverers.forEach(child => child.go());
+	for (const child of recoverers) assert.deepEqual(await child.exit, [0, null]);
+	const store = await RunArchiveStore.open(root);
+	const before = await Promise.all(ids.map(id => readFile(file(id))));
+	for (const [i, id] of ids.entries()) {
+		const records = await store.readArchive(id);
+		const types = id === "empty" ? [] : ["run.started"];
+		if (id === "between") types.push("model.turn_started");
+		if (id === "cancel") types.push("run.cancellation_requested");
+		assert.deepEqual(records.map(record => record.type), [...types, "run.settled"]);
+		assert.equal(records.at(-1)?.settled_state, "interrupted");
+		assert.equal(records.at(-1)?.reason, `recovered_unsealed_run torn_tail_bytes=${id === "torn" ? 4 : 0}`);
+		assert.deepEqual(before[i]!.subarray(0, prefix.get(id)!.length), prefix.get(id));
+		await assert.rejects(store.beginRun(id), ArchiveIdentityError);
+	}
+	await RunArchiveStore.open(root);
+	assert.deepEqual(await Promise.all(ids.map(id => readFile(file(id)))), before);
+});
+
+test("a killed recoverer can resume on either side of the events rename with the original tail count", { timeout: 20000 }, async (t) => {
+	for (const point of ["before", "after"]) {
+		const root = join(await workspace(), "memory");
+		const directory = join(root, "runs", "old");
+		await mkdir(directory, { recursive: true });
+		await writeFile(join(directory, "events.jsonl"), "torn");
+		const child = archiveProcess(t, root, `
+			const rename = fs.rename;
+			fs.rename = async (from, to) => {
+				if (to === join(root, "runs", "old", "events.jsonl") && "${point}" === "before") await pause();
+				await rename(from, to);
+				if (to === join(root, "runs", "old", "events.jsonl") && "${point}" === "after") await pause();
+			};
+			syncBuiltinESMExports();
+			await RunArchiveStore.open(root);
+		`);
+		await child.ready;
+		child.kill();
+		assert.deepEqual(await child.exit, [null, "SIGKILL"]);
+		const store = await RunArchiveStore.open(root);
+		assert.deepEqual(await store.readArchive("old"), [
+			{ type: "run.settled", settled_state: "interrupted", reason: "recovered_unsealed_run torn_tail_bytes=4" },
+		]);
+	}
+});
+
+test("sealed legacy history opens under a read-only root without allocating owner files", async () => {
+	const root = join(await workspace(), "memory");
+	const dir = join(root, "runs", "old");
+	await mkdir(dir, { recursive: true });
+	const line = JSON.stringify({ schema: "run-archive-record/v1", sequence: 0, previous_hash: null, run_id: "old",
+		record: { type: "run.settled", settled_state: "terminal", reason: "done" } });
+	const events = line + "\n";
+	await writeFile(join(dir, "events.jsonl"), events);
+	await writeFile(join(dir, "manifest.json"), JSON.stringify({ schema: "run-archive-manifest/v1", run_id: "old",
+		record_count: 1, head_hash: "sha256:" + sha256(line), events_sha256: sha256(events), settled_state: "terminal", settled_reason: "done" }));
+	await chmod(root, 0o555);
 	try {
-		await handle.write('{"schema":"run-archive-record/v1","seq'); // torn partial line
+		const store = await RunArchiveStore.open(root);
+		assert.deepEqual((await store.readArchive("old")).map(record => record.reason), ["done"]);
+		assert.deepEqual(readdirSync(root), ["runs"]);
 	} finally {
-		await handle.close();
+		await chmod(root, 0o700);
 	}
+});
 
-	// (c) interruption after a cancellation request
-	const writerC = await store.beginRun("run-interrupted-after-cancel");
-	await writerC.append({ type: "run.started", runId: writerC.runId, task: "crash after cancel" });
-	await writerC.append({ type: "run.cancellation_requested", runId: writerC.runId });
-
-	// Reopen: recovery settles all three as interrupted without rewriting records.
-	const bytesBeforeA = await readFile(join(root, "runs", writerA.runId, "events.jsonl"), "utf8");
-	store = await RunArchiveStore.open(root);
-	for (const runId of [writerA.runId, writerB.runId, writerC.runId]) {
-		const manifest = await store.readManifest(runId);
-		assert.equal(manifest.settled_state, "interrupted");
-		const records = await store.readArchive(runId);
-		const last = records.at(-1) as { type: string; settled_state: string; reason: string };
-		assert.equal(last.type, "run.settled");
-		assert.equal(last.settled_state, "interrupted");
-		// causal prefix: sequences 0..n in order
-		records.forEach((_, index) => index);
-		await assert.rejects(store.beginRun(runId), ArchiveIdentityError);
+test("a session whose first observation callback fails releases its unsealed archive", async () => {
+	const directory = await workspace();
+	const observations: SessionObservation[] = [];
+	observations.push = () => { throw Error("fixture observation failed"); };
+	const session = await sessionWithMemory(directory, fauxAdapter().adapter, observations);
+	try {
+		await assert.rejects(session.runTask("test"), /fixture observation failed/);
+		const store = await RunArchiveStore.open(join(directory, "memory"));
+		const [only] = await store.listRuns();
+		assert.equal(only?.settledState, "interrupted");
+	} finally {
+		await session.close();
 	}
-	// (a) recovered with zero torn bytes and an intact prefix
-	const recordsA = await store.readArchive(writerA.runId);
-	assert.deepEqual(
-		recordsA.map((record) => record.type),
-		["run.started", "model.turn_started", "run.settled"],
-	);
-	const manifestA = await store.readManifest(writerA.runId);
-	assert.match(manifestA.settled_reason, /torn_tail_bytes=0/);
-	const appendedMarker = (await readFile(join(root, "runs", writerA.runId, "events.jsonl"), "utf8")).startsWith(bytesBeforeA);
-	assert.ok(appendedMarker, "recovery appends; it never rewrites the durable prefix");
-	// (b) torn tail disclosed
-	const manifestB = await store.readManifest(writerB.runId);
-	assert.match(manifestB.settled_reason, /torn_tail_bytes=[1-9]/);
-	const recordsB = await store.readArchive(writerB.runId);
-	assert.deepEqual(
-		recordsB.map((record) => record.type),
-		["run.started", "run.settled"],
-	);
+});
+
+test("legacy roots recover without sidecars; malformed durable records and I/O errors survive recovery", async () => {
+	const root = join(await workspace(), "memory");
+	const store = await RunArchiveStore.open(root);
+	const path = (id: string, name = "") => join(root, "runs", id, name);
+	await mkdir(path("legacy"));
+	const prefix = JSON.stringify({ schema: "run-archive-record/v1", sequence: 0, run_id: "legacy", previous_hash: null, record: { type: "old" } }) + "\n";
+	await writeFile(path("legacy", "events.jsonl"), prefix);
+	await mkdir(path("broken"));
+	await writeFile(path("broken", "events.jsonl"), "invalid complete record\n");
+	await RunArchiveStore.open(root);
+	assert.deepEqual((await store.readArchive("legacy")).map(record => record.type), ["old", "run.settled"]);
+	await assert.rejects(store.recoverRun("broken"), ArchiveIntegrityError);
+	assert.equal(await readFile(path("broken", "events.jsonl"), "utf8"), "invalid complete record\n");
+	await mkdir(path("io"));
+	await mkdir(path("io", "events.jsonl"));
+	await assert.rejects(store.recoverRun("io"), { code: "EISDIR" });
+	await assert.rejects(readFile(path("io", "manifest.json")), { code: "ENOENT" });
+	await mkdir(path("dangling"));
+	await symlink("missing-manifest", path("dangling", "manifest.json"));
+	await assert.rejects(store.readManifest("dangling"), ArchiveIntegrityError);
+	await assert.rejects(store.recoverRun("dangling"), ArchiveSealedError);
 });
 
 // C-MEM-03: sealed archives refuse every application-owned write interface in
@@ -281,11 +416,7 @@ test("sealed archives refuse append, re-settle, identity reuse, and recovery wri
 	for (const [state, runId] of states) {
 		const writer = await store.beginRun(runId);
 		await writer.append({ type: "run.started", runId, task: `settle as ${state}` });
-		if (state === "interrupted") {
-			await store.recoverRun(runId);
-		} else {
-			await writer.settle(state, "test settlement");
-		}
+		await writer.settle(state, "test settlement");
 		const eventsPath = join(root, "runs", runId, "events.jsonl");
 		const manifestPath = join(root, "runs", runId, "manifest.json");
 		const before = sha256(await readFile(eventsPath, "utf8")) + sha256(await readFile(manifestPath, "utf8"));
