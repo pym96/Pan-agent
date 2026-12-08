@@ -23,7 +23,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { constants, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { lstat, mkdir, open as openFile, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -79,8 +79,8 @@ function sortKeys(value: unknown): unknown {
 	return value;
 }
 
-function sha256Hex(body: string): string {
-	return createHash("sha256").update(body, "utf8").digest("hex");
+function sha256Hex(body: string | Buffer): string {
+	return createHash("sha256").update(body).digest("hex");
 }
 
 function parseLine(line: string, lineNumber: number): ArchiveRecordLine {
@@ -143,10 +143,13 @@ function missing(error: unknown): boolean {
 	return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
+function ownerDirectory(runRoot: string): string {
+	return join(realpathSync(dirname(runRoot)) + ".owners", basename(runRoot));
+}
+
 /** Never unlink a lock inode: every contender for an identity must see the same lock. */
 function takeOwnership(runRoot: string): DatabaseSync {
-	const owners = realpathSync(dirname(runRoot)) + ".owners";
-	const directory = join(owners, basename(runRoot));
+	const directory = ownerDirectory(runRoot);
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 	const database = new DatabaseSync(join(directory, "lock"));
@@ -188,17 +191,62 @@ async function optionalBytes(path: string): Promise<Buffer | undefined> {
 	}
 }
 
-async function publish(path: string, contents: Buffer | string): Promise<void> {
+async function publish(path: string, contents: string, mode: number): Promise<void> {
 	// While we own this run, only a previous interrupted publication can have
 	// left the staging name. Replace the entry without following a link.
 	const pending = path + ".pending";
 	await rm(pending, { force: true });
-	await writeFile(pending, contents, { flag: "wx", flush: true });
+	await writeFile(pending, contents, { flag: "wx", flush: true, mode });
 	await rename(pending, path);
 }
 
 function recordBytes(runId: string, sequence: number, previousHash: string | null, record: Record<string, unknown>): string {
 	return canonicalJson({ schema: RUN_ARCHIVE_RECORD_SCHEMA, sequence, run_id: runId, previous_hash: previousHash, record });
+}
+
+interface TailRepair {
+	inode: string;
+	prefixBytes: number;
+	tornBytes: number;
+	prefixHash: string;
+	originalHash: string;
+}
+
+function parseRepair(bytes: Buffer, inode: string): TailRepair {
+	try {
+		const plan = JSON.parse(bytes.toString("utf8"));
+		if (plan?.inode === inode && Number.isSafeInteger(plan.prefixBytes) && plan.prefixBytes >= 0 &&
+			Number.isSafeInteger(plan.tornBytes) && plan.tornBytes >= 0 &&
+			typeof plan.prefixHash === "string" && /^[0-9a-f]{64}$/.test(plan.prefixHash) &&
+			typeof plan.originalHash === "string" && /^[0-9a-f]{64}$/.test(plan.originalHash)) return plan;
+	} catch { /* Invalid persisted repair metadata must never authorize a write. */ }
+	throw new ArchiveIntegrityError("invalid archive tail repair metadata");
+}
+
+function inspectPrefix(raw: Buffer, runId: string) {
+	let offset = 0;
+	let sequence = 0;
+	let previousHash: string | null = null;
+	let last: Record<string, unknown> | undefined;
+	while (offset < raw.length) {
+		const end = raw.indexOf(10, offset);
+		const bytes = raw.subarray(offset, end === -1 ? raw.length : end);
+		const line = bytes.toString("utf8");
+		if (end === -1) {
+			// A crash may have lost only the delimiter of an otherwise complete record.
+			try { JSON.parse(line); } catch { break; }
+		}
+		const parsed = parseLine(line, sequence + 1);
+		if (last?.type === "run.settled" || !Buffer.from(line).equals(bytes) || parsed.sequence !== sequence ||
+			parsed.run_id !== runId || parsed.previous_hash !== previousHash) {
+			throw new ArchiveIntegrityError(`invalid durable record at byte ${offset} in ${runId}`);
+		}
+		sequence++;
+		previousHash = `sha256:${sha256Hex(line)}`;
+		last = parsed.record;
+		offset = end === -1 ? raw.length : end + 1;
+	}
+	return { offset, sequence, previousHash, last };
 }
 
 export class RunArchiveWriter {
@@ -296,17 +344,17 @@ export class RunArchiveWriter {
 	settle(state: ArchiveSettledState, reason: string): Promise<RunArchiveManifest> {
 		return this.serialize(async () => {
 			await this.appendRecord({ type: "run.settled", settled_state: state, reason });
-			return this.seal(state, reason, await readFile(this.eventsPath));
+			return this.seal(state, reason, sha256Hex(await readFile(this.eventsPath)));
 		});
 	}
 
-	private async seal(state: ArchiveSettledState, reason: string, events: Buffer): Promise<RunArchiveManifest> {
+	private async seal(state: ArchiveSettledState, reason: string, eventsHash: string, mode = 0o666): Promise<RunArchiveManifest> {
 		const manifest: RunArchiveManifest = {
 			schema: RUN_ARCHIVE_MANIFEST_SCHEMA, run_id: this.runId, record_count: this.sequence,
-			head_hash: this.previousHash, events_sha256: createHash("sha256").update(events).digest("hex"),
+			head_hash: this.previousHash, events_sha256: eventsHash,
 			settled_state: state, settled_reason: reason,
 		};
-		await publish(this.manifestPath, canonicalJson(manifest) + "\n");
+		await publish(this.manifestPath, canonicalJson(manifest) + "\n", mode);
 		this.sealed = true;
 		this.release();
 		return manifest;
@@ -317,40 +365,69 @@ export class RunArchiveWriter {
 		const eventsPath = join(runRoot, "events.jsonl");
 		const writer = RunArchiveWriter.resume(runId, eventsPath, join(runRoot, "manifest.json"), 0, null);
 		try {
-			const raw = await optionalBytes(eventsPath) ?? Buffer.alloc(0);
-			let offset = 0;
-			let last: Record<string, unknown> | undefined;
-			for (;;) {
-				const end = raw.indexOf(10, offset);
-				if (end < 0) break;
-				const bytes = raw.subarray(offset, end);
-				const line = bytes.toString("utf8");
-				const parsed = parseLine(line, writer.sequence + 1);
-				if (last?.type === "run.settled" || !Buffer.from(line).equals(bytes) || parsed.sequence !== writer.sequence ||
-					parsed.run_id !== runId || parsed.previous_hash !== writer.previousHash) {
-					throw new ArchiveIntegrityError(`invalid durable record at byte ${offset} in ${runId}`);
+			const planPath = join(ownerDirectory(realpathSync(runRoot)), "tail-repair.json");
+			const saved = await optionalBytes(planPath);
+			// Open the actual inode with write access before planning any recovery. A
+			// writable parent directory does not confer permission to edit its files.
+			const flags = constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+			const handle = await openFile(eventsPath, saved ? flags : flags | constants.O_CREAT, 0o600);
+			try {
+				const stat = await handle.stat({ bigint: true });
+				if (!stat.isFile()) throw new ArchiveIntegrityError("archive events is not a regular file");
+				const inode = `${stat.dev}:${stat.ino}`;
+				const raw = await handle.readFile();
+				const plan = saved ? parseRepair(saved, inode) : undefined;
+				const input = plan ? raw.subarray(0, plan.prefixBytes) : raw;
+				const { offset, sequence, previousHash, last } = inspectPrefix(input, runId);
+				const prefix = raw.subarray(0, offset);
+				if (plan && (offset !== plan.prefixBytes || sha256Hex(prefix) !== plan.prefixHash)) {
+					throw new ArchiveIntegrityError("archive prefix diverges from interrupted tail repair");
 				}
-				writer.sequence++;
-				writer.previousHash = `sha256:${sha256Hex(line)}`;
-				last = parsed.record;
-				offset = end + 1;
-			}
-			// A process can die between publishing settlement bytes and publishing the manifest.
-			if (last?.type === "run.settled") {
-				if (offset !== raw.length || typeof last.reason !== "string" ||
-					!["terminal", "cancelled", "failed", "interrupted"].includes(String(last.settled_state))) {
-					throw new ArchiveIntegrityError(`invalid final settlement for ${runId}`);
+				const tornBytes = plan?.tornBytes ?? raw.length - offset;
+				let reason = `recovered_unsealed_run torn_tail_bytes=${tornBytes}`;
+				let state: ArchiveSettledState = "interrupted";
+				let suffixText = offset > 0 && prefix.at(-1) !== 10 ? "\n" : "";
+				writer.sequence = sequence;
+				writer.previousHash = previousHash;
+				if (last?.type === "run.settled") {
+					if (tornBytes || typeof last.reason !== "string" ||
+						!["terminal", "cancelled", "failed", "interrupted"].includes(String(last.settled_state))) {
+						throw new ArchiveIntegrityError(`invalid final settlement for ${runId}`);
+					}
+					reason = last.reason;
+					state = last.settled_state as ArchiveSettledState;
+				} else {
+					const line = recordBytes(runId, sequence, previousHash, { type: "run.settled", settled_state: state, reason });
+					suffixText += line + "\n";
+					writer.sequence++;
+					writer.previousHash = `sha256:${sha256Hex(line)}`;
 				}
-				return await writer.seal(last.settled_state as ArchiveSettledState, last.reason, raw);
+
+				const suffix = Buffer.from(suffixText);
+				const currentTail = raw.subarray(offset);
+				if (plan && sha256Hex(raw) !== plan.originalHash && !suffix.subarray(0, currentTail.length).equals(currentTail)) {
+					throw new ArchiveIntegrityError("unexpected archive bytes during interrupted tail repair");
+				}
+				if (!currentTail.equals(suffix)) {
+					if (!plan) {
+						const journal: TailRepair = { inode, prefixBytes: offset, tornBytes, prefixHash: sha256Hex(prefix), originalHash: sha256Hex(raw) };
+						await publish(planPath, JSON.stringify(journal), 0o600);
+					}
+					if (currentTail.length) await handle.truncate(offset);
+					let written = 0;
+					while (written < suffix.length) {
+						const result = await handle.write(suffix, written, suffix.length - written, offset + written);
+						if (!result.bytesWritten) throw new Error("archive tail write made no progress");
+						written += result.bytesWritten;
+					}
+				}
+				await handle.sync();
+				await rm(planPath, { force: true });
+				const eventsHash = createHash("sha256").update(prefix).update(suffix).digest("hex");
+				return await writer.seal(state, reason, eventsHash, 0o600);
+			} finally {
+				await handle.close();
 			}
-			const reason = `recovered_unsealed_run torn_tail_bytes=${raw.length - offset}`;
-			const line = recordBytes(runId, writer.sequence, writer.previousHash, { type: "run.settled", settled_state: "interrupted", reason });
-			const events = Buffer.concat([raw.subarray(0, offset), Buffer.from(line + "\n")]);
-			// Publish the intact prefix and its tail accounting together, even if the recoverer dies.
-			await publish(eventsPath, events);
-			writer.sequence++;
-			writer.previousHash = `sha256:${sha256Hex(line)}`;
-			return await writer.seal("interrupted", reason, events);
 		} finally {
 			writer.release();
 		}

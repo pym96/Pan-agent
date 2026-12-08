@@ -314,29 +314,141 @@ test("concurrent recovery after writer death preserves exact prefixes and accoun
 	assert.deepEqual(await Promise.all(ids.map(id => readFile(file(id)))), before);
 });
 
-test("a killed recoverer can resume on either side of the events rename with the original tail count", { timeout: 20000 }, async (t) => {
-	for (const point of ["before", "after"]) {
+test("killed in-place tail repair is repeatable before and after truncate, during append, and before the seal", { timeout: 30000 }, async (t) => {
+	for (const point of ["before truncate", "after truncate", "partial append", "after append", "before seal"]) {
 		const root = join(await workspace(), "memory");
+		const store = await RunArchiveStore.open(root);
 		const directory = join(root, "runs", "old");
-		await mkdir(directory, { recursive: true });
-		await writeFile(join(directory, "events.jsonl"), "torn");
+		await mkdir(directory);
+		const path = join(directory, "events.jsonl");
+		const first = JSON.stringify({ schema: "run-archive-record/v1", run_id: "old", sequence: 0,
+			previous_hash: null, record: { type: "fixture-private-record" } }) + "\n";
+		await writeFile(path, first + "torn", { mode: 0o600 });
 		const child = archiveProcess(t, root, `
-			const rename = fs.rename;
+			const open = fs.open, rename = fs.rename;
+			fs.open = async (...args) => {
+				const handle = await open(...args);
+				if (args[0] !== join(root, "runs", "old", "events.jsonl")) return handle;
+				const truncate = handle.truncate.bind(handle), write = handle.write.bind(handle);
+				handle.truncate = async size => {
+					if ("${point}" === "before truncate") await pause();
+					await truncate(size);
+					if ("${point}" === "after truncate") await pause();
+				};
+				handle.write = async (bytes, start, length, position) => {
+					if ("${point}" === "partial append") {
+						await write(bytes, start, Math.min(length, 15), position);
+						await pause();
+					}
+					const result = await write(bytes, start, length, position);
+					if ("${point}" === "after append") await pause();
+					return result;
+				};
+				return handle;
+			};
 			fs.rename = async (from, to) => {
-				if (to === join(root, "runs", "old", "events.jsonl") && "${point}" === "before") await pause();
+				if ("${point}" === "before seal" && to === join(root, "runs", "old", "manifest.json")) await pause();
 				await rename(from, to);
-				if (to === join(root, "runs", "old", "events.jsonl") && "${point}" === "after") await pause();
 			};
 			syncBuiltinESMExports();
 			await RunArchiveStore.open(root);
 		`);
 		await child.ready;
+		assert.ok(!readdirSync(directory).includes("events.jsonl.pending"));
+		const ownerDir = join(root, "runs.owners", "old");
+		for (const name of readdirSync(ownerDir)) {
+			assert.ok(!(await readFile(join(ownerDir, name))).includes("fixture-private-record"));
+		}
 		child.kill();
 		assert.deepEqual(await child.exit, [null, "SIGKILL"]);
-		const store = await RunArchiveStore.open(root);
-		assert.deepEqual(await store.readArchive("old"), [
+		if (point === "after truncate") {
+			const journal = join(ownerDir, "tail-repair.json");
+			const original = await readFile(journal);
+			await writeFile(journal, "{");
+			await assert.rejects(store.recoverRun("old"), ArchiveIntegrityError);
+			assert.equal(await readFile(path, "utf8"), first);
+			await writeFile(journal, original);
+		}
+		await RunArchiveStore.open(root);
+		assert.deepEqual(await store.readArchive("old"), [{ type: "fixture-private-record" },
 			{ type: "run.settled", settled_state: "interrupted", reason: "recovered_unsealed_run torn_tail_bytes=4" },
 		]);
+		assert.deepEqual(readdirSync(ownerDir), ["lock"]);
+	}
+});
+
+test("non-root recovery respects write access and preserves the original private events inode", { timeout: 15000 }, async (t) => {
+	const child = archiveProcess(t, "", `
+		const { default: assert } = await import("node:assert/strict");
+		if (process.getuid() === 0) {
+			process.setgroups([]);
+			process.setgid(65534);
+			process.setuid(65534);
+		}
+		assert.notEqual(process.getuid(), 0);
+		const directory = await fs.mkdtemp("/tmp/pan-archive-access-");
+		try {
+			const store = await RunArchiveStore.open(directory);
+			for (const mode of [0o400, 0o600]) {
+				const id = String(mode), run = join(directory, "runs", id), events = join(run, "events.jsonl");
+				await fs.mkdir(run);
+				const prefix = JSON.stringify({schema:"run-archive-record/v1",run_id:id,sequence:0,previous_hash:null,
+					record:{type:"private fixture"}}) + "\\n";
+				await fs.writeFile(events, prefix + "torn", {mode});
+				const alias = join(directory, "file-" + id);
+				await fs.link(events, alias);
+				const before = await fs.stat(events);
+				if (mode === 0o400) {
+					await assert.rejects(store.recoverRun(id), {code:"EACCES"});
+					await assert.rejects(RunArchiveStore.open(directory), {code:"EACCES"});
+					assert.equal(await fs.readFile(events, "utf8"), prefix + "torn");
+					assert.deepEqual(await fs.readdir(run), ["events.jsonl"]);
+				} else {
+					await store.recoverRun(id);
+					assert.deepEqual((await store.readArchive(id)).map(r=>r.type), ["private fixture", "run.settled"]);
+					assert.ok((await fs.readFile(alias,"utf8")).startsWith(prefix));
+					assert.deepEqual(await fs.readFile(events), await fs.readFile(alias));
+				}
+				const after = await fs.stat(events);
+				for (const key of ["dev","ino","uid","gid","mode","nlink"]) assert.equal(after[key],before[key],key);
+				assert.equal(after.mode & 0o777, mode);
+			}
+			if (process.platform === "darwin") {
+				const {execFileSync} = await import("node:child_process");
+				const run = join(directory, "runs", "acl"), events = join(run, "events.jsonl");
+				await fs.mkdir(run);
+				await fs.writeFile(events, "torn", {mode:0o600});
+				execFileSync("/bin/chmod", ["+a", "everyone deny write", events]);
+				try {
+					await assert.rejects(store.recoverRun("acl"), e => ["EACCES","EPERM"].includes(e.code));
+					assert.equal(await fs.readFile(events,"utf8"),"torn");
+					assert.deepEqual(await fs.readdir(run), ["events.jsonl"]);
+				} finally { execFileSync("/bin/chmod", ["-N", events]); }
+			}
+		} finally { await fs.rm(directory, {recursive:true,force:true}); }
+		await pause();
+	`);
+	await child.ready;
+	child.go();
+	assert.deepEqual(await child.exit, [0, null]);
+});
+
+test("recovering a complete final JSON record without LF preserves its bytes and any durable settlement", async () => {
+	const root = join(await workspace(), "memory");
+	const store = await RunArchiveStore.open(root);
+	for (const [id, record] of [["regular", { type: "complete" }], ["settled", { type: "run.settled",
+		settled_state: "cancelled", reason: "operator" }]] as const) {
+		const dir = join(root, "runs", id);
+		await mkdir(dir);
+		const path = join(dir, "events.jsonl");
+		const line = JSON.stringify({ schema: "run-archive-record/v1", sequence: 0, run_id: id, previous_hash: null, record });
+		await writeFile(path, line);
+		const manifest = await store.recoverRun(id);
+		const records = await store.readArchive(id);
+		assert.deepEqual(records[0], record);
+		assert.ok((await readFile(path, "utf8")).startsWith(line + "\n"));
+		assert.equal(manifest.settled_reason, id === "regular" ? "recovered_unsealed_run torn_tail_bytes=0" : "operator");
+		assert.equal(records.filter(record => record.type === "run.settled").length, 1);
 	}
 });
 

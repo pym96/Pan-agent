@@ -29,3 +29,13 @@ experimental SQLite warning on the first write. Root aliases resolve to the
 same physical runs directory for locking. Only an absent manifest and an
 available lock permit recovery. Read/lock errors propagate, and malformed
 complete records remain in place for inspection.
+
+Recovery opens the original events file for reading and writing, keeping its
+inode, permissions, ownership, ACL and hard links. A read-only events file
+remains unsealed if the OS denies write access. Complete records missing only
+their final newline keep their bytes. Before repairing a tail in place, Pan
+records its inode identity, byte counts and hashes in a private
+`tail-repair.json` in the run's ownership directory. After a crash it verifies
+the original prefix and recognizes a partial settlement append. It removes the
+repair metadata after syncing the final bytes. Recovery never stages a copy of
+an events file, and creates new recovery manifests with mode 0600.
