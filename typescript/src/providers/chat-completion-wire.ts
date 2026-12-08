@@ -1,5 +1,5 @@
 import type { AgentToolDefinition } from "../protocol/agent-tool.ts";
-import { assertJsonObject, type ToolCall } from "../protocol/canonical-protocol.ts";
+import { assertJsonObject, UNAVAILABLE, type Availability, type ResponseIdentity, type ToolCall } from "../protocol/canonical-protocol.ts";
 
 export type WireRecord = Record<string, unknown>;
 
@@ -93,6 +93,19 @@ export async function* readSseEvents(reject: RejectField, body: AsyncIterable<Ui
 	if (buffer.length > 0) processLine(buffer);
 	if (dataLines.length > 0) events.push(dataLines.join("\n"));
 	for (const event of events) yield event;
+}
+
+function reported(value: string | undefined): Availability<string> {
+	return value === undefined ? UNAVAILABLE : { status: "reported", value };
+}
+
+export function responseIdentityOf(provider: string, accumulator: IdentityAccumulator = {}): ResponseIdentity {
+	return {
+		provider: { status: "reported", value: provider },
+		model: reported(accumulator.model),
+		responseId: reported(accumulator.id),
+		backendFingerprint: reported(accumulator.fingerprint),
+	};
 }
 
 export function observeIdentity(reject: RejectField, accumulator: IdentityAccumulator, envelope: WireRecord): void {

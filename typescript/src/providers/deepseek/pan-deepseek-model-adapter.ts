@@ -1,6 +1,6 @@
 import {
 	appendToolCall, completeToolCalls, encodeToolDefinitions, isRecord, observeIdentity,
-	readBodyBytes, readSseEvents, type IdentityAccumulator, type WireRecord, type WireToolCallAccumulator,
+	readBodyBytes, readSseEvents, responseIdentityOf, type IdentityAccumulator, type WireRecord, type WireToolCallAccumulator,
 } from "../chat-completion-wire.ts";
 import { abortableBody } from "./abortable-body.ts";
 import { validateAgentToolDefinitions } from "../../protocol/agent-tool.ts";
@@ -10,7 +10,6 @@ import {
 	validateCanonicalContext,
 	validateModelOutcome,
 	type AssistantMessage,
-	type Availability,
 	type JsonValue,
 	type Message,
 	type ModelFailure,
@@ -117,33 +116,11 @@ function messageKey(message: AssistantMessage): string {
 	return stableJson(message as unknown as JsonValue);
 }
 
-function reported(value: string | undefined): Availability<string> {
-	return value === undefined ? UNAVAILABLE : { status: "reported", value };
-}
-
-function identityOf(accumulator: IdentityAccumulator): ResponseIdentity {
-	return {
-		provider: { status: "reported", value: "deepseek" },
-		model: reported(accumulator.model),
-		responseId: reported(accumulator.id),
-		backendFingerprint: reported(accumulator.fingerprint),
-	};
-}
-
-function unavailableIdentity(): ResponseIdentity {
-	return {
-		provider: { status: "reported", value: "deepseek" },
-		model: UNAVAILABLE,
-		responseId: UNAVAILABLE,
-		backendFingerprint: UNAVAILABLE,
-	};
-}
-
 function failure(
 	category: ModelFailureCategory,
 	detail: string,
 	retryable: boolean,
-	identity: ResponseIdentity = unavailableIdentity(),
+	identity: ResponseIdentity = responseIdentityOf("deepseek"),
 	usage: Usage = UNAVAILABLE,
 ): ModelFailure {
 	return { kind: "failure", category, detail, retryable, identity, usage };
@@ -345,7 +322,7 @@ async function assembleSuccessfulResponse(response: DeepSeekTransportResponse, r
 	if (doneCount !== 1) protocol("deepseek_sse_done_missing");
 	if (finishReason === undefined || usage === undefined) protocol("deepseek_sse_terminal_missing");
 	if (identity.created === undefined) protocol("deepseek_created_missing");
-	const responseIdentity = identityOf(identity);
+	const responseIdentity = responseIdentityOf("deepseek", identity);
 	if (finishReason === "content_filter") {
 		return {
 			outcome: failure("provider", "deepseek_content_filtered", false, responseIdentity, usage),

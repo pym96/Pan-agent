@@ -3,7 +3,7 @@
  *  Legacy remains stateless; K3 continuation is private and exact-message-bound. No raw error detail. */
 import {
 	appendToolCall, completeToolCalls, encodeToolDefinitions, isRecord, observeIdentity,
-	readBodyBytes, readSseEvents, type IdentityAccumulator, type WireRecord, type WireToolCallAccumulator,
+	readBodyBytes, readSseEvents, responseIdentityOf, type IdentityAccumulator, type WireRecord, type WireToolCallAccumulator,
 } from "../chat-completion-wire.ts";
 import { validateAgentToolDefinitions } from "../../protocol/agent-tool.ts";
 import {
@@ -12,7 +12,6 @@ import {
 	validateCanonicalContext,
 	validateModelOutcome,
 	type AssistantMessage,
-	type Availability,
 	type JsonValue,
 	type Message,
 	type ModelFailure,
@@ -68,33 +67,11 @@ function rejectWireField(detail: string): never {
 	return protocol(`kimi_${detail}`);
 }
 
-function reported(value: string | undefined): Availability<string> {
-	return value === undefined ? UNAVAILABLE : { status: "reported", value };
-}
-
-function identityOf(accumulator: IdentityAccumulator): ResponseIdentity {
-	return {
-		provider: { status: "reported", value: "kimi-code" },
-		model: reported(accumulator.model),
-		responseId: reported(accumulator.id),
-		backendFingerprint: reported(accumulator.fingerprint),
-	};
-}
-
-function unavailableIdentity(): ResponseIdentity {
-	return {
-		provider: { status: "reported", value: "kimi-code" },
-		model: UNAVAILABLE,
-		responseId: UNAVAILABLE,
-		backendFingerprint: UNAVAILABLE,
-	};
-}
-
 function failure(
 	category: ModelFailureCategory,
 	detail: string,
 	retryable: boolean,
-	identity: ResponseIdentity = unavailableIdentity(),
+	identity: ResponseIdentity = responseIdentityOf("kimi-code"),
 	usage: Usage = UNAVAILABLE,
 ): ModelFailure {
 	return { kind: "failure", category, detail, retryable, identity, usage };
@@ -276,7 +253,7 @@ async function assembleSuccessfulResponse(response: KimiTransportResponse, reque
 	if (doneCount !== 1) protocol("kimi_sse_done_missing");
 	if (finishReason === undefined) protocol("kimi_sse_terminal_missing");
 	if (identity.created === undefined) protocol("kimi_created_missing");
-	const responseIdentity = identityOf(identity);
+	const responseIdentity = responseIdentityOf("kimi-code", identity);
 	if (finishReason === "content_filter") {
 		return { outcome: failure("provider", "kimi_content_filtered", false, responseIdentity, usage) };
 	}
