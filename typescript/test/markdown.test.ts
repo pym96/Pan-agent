@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PassThrough } from 'node:stream';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { RunArchiveStore } from '../src/memory/run-archive.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { markdownRows, paintMarkdown } from '../src/tui/markdown.ts';
 import { width, graphemes, wrap } from '../src/tui/daily-editor.ts';
 import { DailyWorkspace } from '../src/tui/daily-workspace.ts';
@@ -51,15 +51,19 @@ test('actual workspace renders assistant only, retains raw input and tool rows, 
  for(const columns of [40,120,80]){f.output.columns=columns;f.ui.draw();assert.equal(f.ui.entries.find(e=>e.role==='Pan')!.text,raw);}
  assert.equal(f.requests(),0);
 });
+async function seal(store:RunArchiveStore,id:string,answer:string){
+ const writer=await store.beginRun(id);
+ await writer.append({type:'run.started',runId:id,task:'fixture'});
+ await writer.append({type:'model.turn_settled',runId:id,text:answer});
+ await writer.append({type:'run.terminal',runId:id,status:'completed'});
+ await writer.settle('terminal','completed');
+}
 test('sealed replay scrolls every wrapped Markdown row with terminal keys and clamps after resize',async t=>{
  const root=await mkdtemp(join(tmpdir(),'md-replay-'));
  t.after(()=>rm(root,{recursive:true,force:true}));
- const store=await RunArchiveStore.open(root), writer=await store.beginRun('r');
+ const store=await RunArchiveStore.open(root);
  const answer=[sample,...Array.from({length:29},(_,i)=>'line '+i),('界é👩‍💻').repeat(40)+' END'].join('\n');
- await writer.append({type:'run.started',runId:'r',task:'fixture'});
- await writer.append({type:'model.turn_settled',runId:'r',text:answer});
- await writer.append({type:'run.terminal',runId:'r',status:'completed'});
- await writer.settle('terminal','completed');
+ await seal(store,'r',answer);
  const records=await store.readArchive('r');
  const f=fixture({archiveStore:store});
  f.output.columns=40;f.output.rows=12;
@@ -88,6 +92,51 @@ test('sealed replay scrolls every wrapped Markdown row with terminal keys and cl
   f.input.write('\x1b[6~');checkBody(expected,Math.min(end,Math.max(0,end-6)+5));
  }
  assert.deepEqual(await store.readArchive('r'),records);
+ assert.equal(f.requests(),0);
+});
+
+test('a closed archive command cannot replace the current screen or its copied text',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'md-switch-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const store=await RunArchiveStore.open(root);
+ await seal(store,'old','First answer');await seal(store,'new','Second answer');
+ let release!:()=>void;
+ const pending=new Promise<void>(resolve=>{release=resolve;});
+ const read=store.readArchive.bind(store);
+ t.mock.method(store,'readArchive',async(id:string)=>{
+  if(id==='old')await pending;
+  return read(id);
+ });
+ const f=fixture({archiveStore:store});
+ const command=t.mock.method(f.ui as unknown as {command(text:string):Promise<void>},'command');
+ const open=(text:string)=>{
+  f.input.write(text+'\r');
+  return command.mock.calls.at(-1)!.result!;
+ };
+ f.ui.start();t.after(()=>f.ui.dispose());
+ const old=open(':replay old');
+ f.input.write('\x07');
+ await open(':replay new');
+ const current=f.frame();
+ assert.match(current,/Second answer/);
+ release();await old;
+ assert.equal(f.frame(),current);
+ f.input.write('\x19');
+ const file=(f.ui as unknown as {lastCopyFile:string}).lastCopyFile;
+ t.after(()=>rm(dirname(file),{recursive:true,force:true}));
+ const copy=await readFile(file,'utf8');
+ assert.match(copy,/Second answer$/);assert.doesNotMatch(copy,/First answer/);
+ f.input.write('\x07');
+ for(const previous of [':runs',':replay missing']){
+  f.input.write('\x07');
+  const late=open(previous);
+  f.input.write('\x07');
+  await open(':context');
+  const context=f.frame();
+  await late;
+  assert.equal(f.frame(),context);
+  assert.deepEqual(f.ui.overlay?.lines,['Context messages 0']);
+ }
  assert.equal(f.requests(),0);
 });
 

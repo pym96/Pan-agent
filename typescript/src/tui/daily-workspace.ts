@@ -210,20 +210,48 @@ export class DailyWorkspace {
   if(text===':copy'){this.copyView();return;}
   if(text===':exit'){this.end();return;}
   if(text===':preview'||text===':attachments'){this.preview();return;}
-  const focus=this.focus;this.overlay={title:'View only · '+text.split(' ')[0],lines:[],offset:0,focus};
+  const focus=this.focus;
+  const view:Overlay={title:'View only · '+text.split(' ')[0],lines:[],offset:0,focus};
+  this.overlay=view;
   try{
    if(text===':fallback'||text.startsWith(':fallback ')){
     const choice=text.slice(10);
-    this.overlay.lines.push(this.options.fallback?.choose(choice)??'Fallback unavailable for this execution mode.');
+    view.lines.push(this.options.fallback?.choose(choice)??'Fallback unavailable for this execution mode.');
    }
-   else if(text===':trust off'){this.options.session.revokeShellTrust();this.overlay.lines.push('Shell session trust revoked. Next command requires Allow once.');}
-   else if(text===':details'){const lines:string[]=[];this.overlay.copyLines=()=>lines;this.options.presentation!.details(line=>lines.push(line));if(focus==='transcript'){const tool=this.entries.filter(e=>e.role==='Tool')[this.toolCursor];if(tool)this.overlay.offset=Math.max(0,this.overlay.lines.findIndex(line=>line.includes(tool.text)));}}
-   else if(text===':help')this.overlay.lines.push('In native public mode, ask a question about a public document. The model can call web_fetch to read it.','Public GitHub overview: /repo https://github.com/OWNER/REPO (read-only).','After native setup is unavailable: :fallback cancel / once / task; select a scope and submit a new task. Each host action needs approval.','Enter sends an idle nonblank draft; busy Enter never queues.','Alt-Enter: newline. Ctrl-V: safe paste/edit mode; Ctrl-G exits it.','@ file picker; arrows choose; Tab attaches; Enter only hints; Ctrl-P preview; Ctrl-R remove.','Drag to select text. Ctrl-Y copies the full transcript or current view (including retained tool output). :copy also works from the composer.','Use the terminal scrollbar or wheel to read earlier conversation. Up/Down: prompt history at draft edges.','Compatibility: raw Esc reserves a frame prefix, never Back. Ctrl-G backs out; pending tails drain before raw typing resumes. Paste enters literal data.','Ctrl-C exits while idle, including pickers and views. During a task Ctrl-C cancels, then Ctrl-C exits. Ctrl-D exits even with pending input; :exit quits. :details / :runs / :replay ID are view only.');
-   else if(text===':context')this.overlay.lines.push(`Context messages ${this.options.session.contextMessageCount}`);
-   else if(text===':runs'){const store=this.options.archiveStore;if(!store)this.overlay.lines.push('Archives not configured');else{const entries=await readdir(join(store.root,'runs'),{withFileTypes:true});this.overlay.lines.push('Archived records · view only');if(!entries.length)this.overlay.lines.push('No submitted run yet');for(const e of entries)if(e.isDirectory()&&/^[A-Za-z0-9_-]+$/.test(e.name))this.overlay.lines.push(terminalText(e.name));}}
-   else if(text.startsWith(':replay ')){const id=text.slice(8).trim(),store=this.options.archiveStore;if(!store||!/^[A-Za-z0-9_-]+$/.test(id))throw Error();const dir=join(store.root,'runs',id);if(!(await lstat(dir)).isDirectory())throw Error();for(const f of ['manifest.json','events.jsonl'])if(!(await lstat(join(dir,f))).isFile())throw Error();const records=await store.readArchive(id);this.replaying=true;try{this.options.presentation!.replay(records,id);}finally{this.replaying=false;}const activity=ToolActivity.replay(records,id);this.overlay.lines=['REPLAY · view only',activity.summary,...activity.lines];this.overlay.copyLines=()=>['REPLAY · view only',activity.summary,...activity.copyLines,...(final?['Final response']:[])];const final=records.filter(e=>(e.type==='model.turn_settled'||e.type==='repository.overview')&&typeof e.text==='string').at(-1);if(final){this.overlay.lines.push('Final response');this.overlay.assistantText=String(final.text);}}
-   else this.overlay.lines.push('Unknown command · no execution');
-  }catch{if(this.overlay)this.overlay.lines.push('Archive unavailable · no execution');}this.draw();
+   else if(text===':trust off'){this.options.session.revokeShellTrust();view.lines.push('Shell session trust revoked. Next command requires Allow once.');}
+   else if(text===':details'){const lines:string[]=[];view.copyLines=()=>lines;this.options.presentation!.details(line=>lines.push(line));if(focus==='transcript'){const tool=this.entries.filter(e=>e.role==='Tool')[this.toolCursor];if(tool)view.offset=Math.max(0,view.lines.findIndex(line=>line.includes(tool.text)));}}
+   else if(text===':help')view.lines.push('In native public mode, ask a question about a public document. The model can call web_fetch to read it.','Public GitHub overview: /repo https://github.com/OWNER/REPO (read-only).','After native setup is unavailable: :fallback cancel / once / task; select a scope and submit a new task. Each host action needs approval.','Enter sends an idle nonblank draft; busy Enter never queues.','Alt-Enter: newline. Ctrl-V: safe paste/edit mode; Ctrl-G exits it.','@ file picker; arrows choose; Tab attaches; Enter only hints; Ctrl-P preview; Ctrl-R remove.','Drag to select text. Ctrl-Y copies the full transcript or current view (including retained tool output). :copy also works from the composer.','Use the terminal scrollbar or wheel to read earlier conversation. Up/Down: prompt history at draft edges.','Compatibility: raw Esc reserves a frame prefix, never Back. Ctrl-G backs out; pending tails drain before raw typing resumes. Paste enters literal data.','Ctrl-C exits while idle, including pickers and views. During a task Ctrl-C cancels, then Ctrl-C exits. Ctrl-D exits even with pending input; :exit quits. :details / :runs / :replay ID are view only.');
+   else if(text===':context')view.lines.push(`Context messages ${this.options.session.contextMessageCount}`);
+   else if(text===':runs'){
+    const store=this.options.archiveStore;
+    if(!store)view.lines.push('Archives not configured');
+    else{
+     const entries=await readdir(join(store.root,'runs'),{withFileTypes:true});
+     if(this.overlay!==view)return;
+     view.lines.push('Archived records · view only');
+     if(!entries.length)view.lines.push('No submitted run yet');
+     for(const e of entries)if(e.isDirectory()&&/^[A-Za-z0-9_-]+$/.test(e.name))view.lines.push(terminalText(e.name));
+    }
+   }
+   else if(text.startsWith(':replay ')){
+    const id=text.slice(8).trim(),store=this.options.archiveStore;
+    if(!store||!/^[A-Za-z0-9_-]+$/.test(id))throw Error();
+    const dir=join(store.root,'runs',id);
+    if(!(await lstat(dir)).isDirectory())throw Error();
+    for(const f of ['manifest.json','events.jsonl'])if(!(await lstat(join(dir,f))).isFile())throw Error();
+    const records=await store.readArchive(id);
+    if(this.overlay!==view||this.closing)return;
+    this.replaying=true;
+    try{this.options.presentation!.replay(records,id);}finally{this.replaying=false;}
+    const activity=ToolActivity.replay(records,id);
+    const final=records.filter(e=>(e.type==='model.turn_settled'||e.type==='repository.overview')&&typeof e.text==='string').at(-1);
+    view.lines=['REPLAY · view only',activity.summary,...activity.lines];
+    view.copyLines=()=>['REPLAY · view only',activity.summary,...activity.copyLines,...(final?['Final response']:[])];
+    if(final){view.lines.push('Final response');view.assistantText=String(final.text);}
+   }
+   else view.lines.push('Unknown command · no execution');
+  }catch{view.lines.push('Archive unavailable · no execution');}
+  if(this.overlay===view)this.draw();
  }
  private observe(event:SessionObservation):void {
   if(event.type==='run.started'){this.runId=event.runId;const decoded=decodeAttachedTask(event.task);this.history.push(decoded?.prompt??event.task);if(this.historyIndex!==undefined)this.restoreHistory();this.entries.push({role:'You',text:decoded?.prompt??event.task,status:decoded?`${decoded.attachments.length} attached snapshot(s)`:''});this.active={role:'Pan',text:'',status:event.taskKind==='repository_overview'?'Reading public repository':'Waiting for model'};this.entries.push(this.active);}
