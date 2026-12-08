@@ -319,7 +319,21 @@ export class DailyWorkspace {
     const receipt=this.copyReceipt,lines=['Copy output',...receipt.lines].flatMap(line=>wrap(line,w-3));
     receipt.offset=Math.min(receipt.offset,Math.max(0,lines.length-bodyRows));
     body=lines.slice(receipt.offset,receipt.offset+bodyRows).map(text=>({text}));
-   }else if(this.overlay){const lines:{text:string;cells?:StyledCell[]}[]=[this.overlay.title,...this.overlay.lines].flatMap(s=>wrap(s,w-3).map(t=>({text:'│ '+t})));if(this.overlay.assistantText!==undefined)for(const r of markdownRows(this.overlay.assistantText,w-3))lines.push({text:'│ '+r.text,cells:[{text:'│'},{text:' '},...r.cells]});this.overlay.offset=Math.min(this.overlay.offset,Math.max(0,lines.length-bodyRows));body=lines.slice(this.overlay.offset,this.overlay.offset+bodyRows);}
+   }else if(this.overlay){
+    const overlay=this.overlay;
+    const lines:{text:string;cells?:StyledCell[]}[]=[];
+    const end=overlay.offset+bodyRows;
+    // Wrapping the visible prefix is sufficient both to fill the screen and to clamp at EOF.
+    for(let i=-1;i<overlay.lines.length && lines.length<end;i++){
+     const logicalLine=i<0?overlay.title:overlay.lines[i]!;
+     for(const text of wrap(logicalLine,w-3))lines.push({text:'│ '+text});
+    }
+    if(lines.length<end && overlay.assistantText!==undefined){
+     for(const row of markdownRows(overlay.assistantText,w-3))lines.push({text:'│ '+row.text,cells:[{text:'│'},{text:' '},...row.cells]});
+    }
+    overlay.offset=Math.min(overlay.offset,Math.max(0,lines.length-bodyRows));
+    body=lines.slice(overlay.offset,overlay.offset+bodyRows);
+   }
    rows.push(...body.slice(-bodyRows));
    if(p){const safe=terminalText(p.editor.text),before=terminalText(p.editor.text.slice(0,p.editor.caret));const col=graphemes(before).reduce((n,g)=>n+width(g),0);const start=Math.max(0,col-(w-5));let off=0,skipped=0;const visible=graphemes(safe).filter(g=>{const n=off;off+=width(g);if(n<start){skipped=off;return false;}return true;}).join('');rows.push({text:`File ${p.capturing?'Capturing':p.loading?'Loading':`${matches.length? p.index+1:0}/${matches.length}`} · Tab Attach · Ctrl-G Back`});cursor={row:rows.length,col:Math.min(w-1,2+col-skipped)};rows.push({text:'@ '+visible,kind:'focus'});const count=pickerRows-2;const begin=Math.max(0,p.index-count+1);for(let i=0;i<count;i++){const index=begin+i;rows.push({text:matches[index]===undefined?'':`${index===p.index?'>':' '} ${terminalText(matches[index]!)}`,kind:index===p.index?'focus':undefined});}}
    rows.push({text:'─'.repeat(w),kind:'secondary'});

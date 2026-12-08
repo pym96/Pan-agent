@@ -7,7 +7,7 @@ import type { TuiOptions } from '../src/tui/tui.ts';
 import { ToolActivity } from '../src/tui/tool-activity.ts';
 
 type Priv={observe(e:unknown):void;activityOverlay():void;overlay?:{title:string;lines:string[];focus:string}};
-function fixture(){const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode() {}});const output=Object.assign(new PassThrough(),{isTTY:true,columns:120,rows:40});const session={cancel(){},runTask(){return new Promise(()=>{});},close:async()=>{},contextMessageCount:0};return new DailyWorkspace({input,output,workspace:'/tmp',presentation:createCompactPresentation(),session,model:'faux',provider:'faux'} as unknown as TuiOptions);}
+function fixture(output=Object.assign(new PassThrough(),{isTTY:true,columns:120,rows:40})){const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode() {}});const session={cancel(){},runTask(){return new Promise(()=>{});},close:async()=>{},contextMessageCount:0};return new DailyWorkspace({input,output,workspace:'/tmp',presentation:createCompactPresentation(),session,model:'faux',provider:'faux'} as unknown as TuiOptions);}
 test('C-ACT-01/02/03 one safe Tools digest replaces returned rows and opens chronological view-only activity',()=>{const ui=fixture(),p=ui as unknown as Priv;const secret='CANARY_COMMAND_FULL_PATH_RESULT_CALL_ID_SHA';p.observe({type:'run.started',runId:'r',task:'x'});for(let i=0;i<12;i++){const name=i===1?'bash':i===2?'unknown':'read',args=name==='read'?{path:`/private/${secret}/file-${i}\u202e.txt`}:{command:secret};p.observe({type:'tool.started',runId:'r',toolCallId:`${secret}-${i}`,toolName:name,arguments:args});if(i<11)p.observe({type:'tool.settled',runId:'r',toolCallId:`${secret}-${i}`,toolName:name,isError:i===3,text:secret});}
  assert.equal(ui.entries.filter(e=>e.role==='Tool'&&e.status==='Activity').length,1);const digest=ui.entries.find(e=>e.role==='Tool'&&e.status==='Activity')!;assert.match(digest.text,/running read · 11 completed · 1 failed · View activity/);assert.doesNotMatch(digest.text,new RegExp(secret));
  p.activityOverlay();assert.equal(p.overlay?.title,'Tool activity · view only');assert.equal(p.overlay?.lines.length,12);assert.match(p.overlay?.lines[0]??'',/^1\. read · read · file-0\\u202e\.txt · Returned$/);assert.match(p.overlay?.lines[11]??'',/Running$/);assert.doesNotMatch(p.overlay?.lines.join('\n')??'',new RegExp(secret));
@@ -46,4 +46,80 @@ test('C-ACT-01/03 one and five call runs use exact totals and escaped basename r
   assert.equal(a.summary,`${count} completed · 1 failed · latest read · a\\u202e\\u001b.txt · View activity`);
   assert.doesNotMatch(a.lines.join('\n'),/HIDDEN|[\u202e\x1b]/);
  }
+});
+
+test('interleaved calls retain start order, earliest running tool and settlement-order latest', () => {
+ const runId = 'mixed';
+ const start = (id: string, name: string) => ({type:'tool.started', runId, toolCallId:id, toolName:name});
+ const settle = (id: string, name: string, isError: boolean, text?: string) => ({type:'tool.settled', runId, toolCallId:id, toolName:name, isError, text});
+ const events = [
+  start('__proto__', 'read'), start('constructor', 'edit'), start('last', 'write'),
+  settle('constructor', 'edit', true, 'failed output'), settle('__proto__', 'read', false, ''),
+  settle('last', 'write', false), start('next', 'bash'), settle('next', 'bash', false, 'done'),
+ ];
+ const summaries = [
+  'running read · 0 completed · 0 failed', 'running read · 0 completed · 0 failed',
+  'running read · 0 completed · 0 failed', 'running read · 1 completed · 1 failed',
+  'running write · 2 completed · 1 failed', '3 completed · 1 failed · latest write',
+  'running bash · 3 completed · 1 failed', '4 completed · 1 failed · latest bash',
+ ];
+ const live = new ToolActivity(runId);
+ events.forEach((event, index) => {
+  live.observe(event);
+  assert.equal(live.summary, summaries[index]+' · View activity');
+ });
+ const rows = ['1. read · read · Returned', '2. edit · edit · Error', '3. write · write · Returned', '4. bash · bash · Returned'];
+ const replay = ToolActivity.replay([{type:'run.started',runId}, ...events, {type:'run.terminal',runId}], runId);
+ for(const view of [live, replay]){
+  assert.deepEqual(view.lines, rows);
+  assert.deepEqual(view.copyLines, [rows[0], '', rows[1], 'failed output', rows[2], rows[3], 'done']);
+  assert.equal(view.summary, '4 completed · 1 failed · latest bash · View activity');
+ }
+});
+
+test('invalid identity, order and duplicate boundaries fail closed for display and retained copy', () => {
+ const runId = 'one';
+ const first = {type:'run.started', runId};
+ const last = {type:'run.terminal', runId};
+ const call = {type:'tool.started', runId, toolCallId:'id', toolName:'read'};
+ const result = {...call, type:'tool.settled', isError:false, text:'retained output'};
+ const empty = ToolActivity.replay([first,last], runId);
+ assert.equal(empty.summary, '0 completed · 0 failed · latest unavailable · View activity');
+ assert.deepEqual(empty.copyLines, []);
+ for(const records of [
+  [first, call, call, result, last], [first, result, call, last], [first, call, result, result, last],
+  [first, {...call, toolCallId:''}, result, last], [first, call, {...result, toolCallId:undefined}, last],
+  [first, call, {...result, isError:'false'}, last], [first, call, {...result, runId:'other'}, last],
+  [first, first, call, result, last], [first, call, result, last, last],
+ ]){
+  const view = ToolActivity.replay(records, runId);
+  assert.match(view.summary, /inconsistent records/);
+  assert.deepEqual(view.lines, ['Activity unavailable · inconsistent records']);
+  assert.deepEqual(view.copyLines, view.lines);
+ }
+});
+
+test('activity viewport counts wrapped rows and clamps past the final answer on resize', () => {
+ const output = Object.assign(new PassThrough(), {isTTY:true, columns:40, rows:12});
+ let frame = '';
+ output.on('data', chunk => { frame = chunk.toString(); });
+ const ui = fixture(output);
+ const first = '界'.repeat(26);
+ ui.overlay = {title:'Tool history', focus:'composer', offset:0, lines:[first, ...Array.from({length:9}, (_, i) => 'call-'+i)], assistantText:'**Final answer**'};
+ ui.draw();
+ assert.match(frame, /Tool history/);
+ assert.match(frame, /call-2/);
+ assert.doesNotMatch(frame, /call-8|Final answer/);
+ ui.overlay.offset = 100;
+ ui.draw();
+ assert.match(frame, /call-8/);
+ assert.doesNotMatch(frame, /Tool history/);
+ const oldOffset = ui.overlay.offset;
+ output.columns = 100;
+ output.rows = 40;
+ ui.draw();
+ assert.ok(oldOffset > 0);
+ assert.equal(ui.overlay.offset, 0);
+ assert.match(frame, /Tool history/);
+ assert.match(frame, /call-8/);
 });
