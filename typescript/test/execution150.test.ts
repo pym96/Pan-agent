@@ -117,3 +117,141 @@ test('absolute deadline re-arms after a fractional wake and cancellation removes
   assert.equal(expired,cancel?0:1);assert.deepEqual(waits,[2000,1]);assert.equal(clock.timers.length,0);
  }
 });
+
+const budgetLimits = {maxModelTurns: 4, maxToolSteps: 5};
+const restoredBudget = {modelCalls: 1, toolCalls: 2};
+
+test('budget registration failure leaves counts, usage and run identity available for a retry', async () => {
+ const recorded: Record<string, unknown>[] = [];
+ let fail = true;
+ const ledger = new BudgetLedger({}, undefined, async event => {
+  if (fail) throw Error('accounting write failed');
+  recorded.push(event);
+ });
+ const empty = ledger.snapshot();
+ await assert.rejects(ledger.begin('resume', budgetLimits, restoredBudget), /accounting write failed/);
+ assert.deepEqual(ledger.snapshot(), empty);
+ fail = false;
+ const run = await ledger.begin('resume', budgetLimits, restoredBudget);
+ assert.deepEqual(run.snapshot(), restoredBudget);
+ assert.deepEqual(ledger.snapshot(), {...restoredBudget, usage: {status: 'unavailable'}});
+ await assert.rejects(ledger.begin('resume', budgetLimits), /duplicate_run_identity/);
+ assert.deepEqual(recorded, [{type: 'budget.run', runId: 'resume', limits: budgetLimits, restored: restoredBudget}]);
+});
+
+test('invalid registration and restored counter overflow leave no accounting event or claimed identity', async () => {
+ const ids: unknown[] = [];
+ const ledger = new BudgetLedger({}, undefined, async event => { ids.push(event.runId); });
+ await ledger.begin('existing', budgetLimits, {modelCalls: 0, toolCalls: Number.MAX_SAFE_INTEGER});
+ const baseline = ledger.snapshot();
+ await assert.rejects(ledger.begin('', budgetLimits), /duplicate_run_identity/);
+ await assert.rejects(ledger.begin('next', {...budgetLimits, maxModelTurns: 0}), /positive integer/);
+ for (const value of [-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+  await assert.rejects(ledger.begin('next', budgetLimits, {modelCalls: value, toolCalls: 0}), /invalid_restored_budget/);
+ }
+ await assert.rejects(ledger.begin('next', budgetLimits, restoredBudget), /restored_budget_overflow/);
+ assert.deepEqual(ledger.snapshot(), baseline);
+ assert.deepEqual(ids, ['existing']);
+ const next = await ledger.begin('next', budgetLimits);
+ assert.equal(await next.admit('tools', 1), undefined);
+ assert.deepEqual(ids, ['existing', 'next']);
+});
+
+function signalGate() {
+ let open!: () => void;
+ const wait = new Promise<void>(resolve => { open = resolve; });
+ return {wait, open};
+}
+
+test('registration waits its turn with reservations, duplicate begins and repeated settlements', async () => {
+ const entered = signalGate(), release = signalGate();
+ const events: string[] = [];
+ const ledger = new BudgetLedger({modelCalls: 2, toolCalls: 3}, undefined, async event => {
+  events.push(event.type + '/' + event.runId);
+  if (event.type === 'budget.run' && event.runId === 'restored') {
+   entered.open();
+   await release.wait;
+  }
+ });
+ const first = await ledger.begin('first', budgetLimits);
+ const ticket = (await first.admit('model', 1))!;
+ const before = ledger.snapshot();
+ const input = {...restoredBudget};
+ const restored = ledger.begin('restored', budgetLimits, input);
+ await entered.wait;
+ const duplicate = assert.rejects(ledger.begin('restored', budgetLimits), /duplicate_run_identity/);
+ const other = ledger.begin('other', budgetLimits);
+ const denied = first.admit('model', 1);
+ const remaining = first.admit('tools', 1);
+ const settle = Promise.all([first.settle(ticket), first.settle(ticket)]);
+ input.toolCalls = 0;
+ assert.deepEqual(ledger.snapshot(), before);
+ release.open();
+ const [run, , otherRun, noTicket, toolTicket] = await Promise.all([restored, duplicate, other, denied, remaining, settle]);
+ assert.deepEqual(run.snapshot(), restoredBudget);
+ assert.equal(noTicket, undefined);
+ assert.equal(toolTicket?.count, 1);
+ assert.equal(await otherRun.admit('tools', 1), undefined);
+ assert.deepEqual(ledger.snapshot(), {modelCalls: 2, toolCalls: 3, usage: {status: 'unavailable'}});
+ assert.deepEqual(events, ['budget.run/first', 'budget.reserved/first', 'budget.run/restored',
+  'budget.run/other', 'budget.reserved/first', 'budget.settled/first']);
+});
+
+test('registration queued behind a failing reservation checks its restored sum against committed state', async () => {
+ const entered = signalGate(), release = signalGate();
+ const ledger = new BudgetLedger({}, undefined, async event => {
+  if (event.type === 'budget.reserved') {
+   entered.open();
+   await release.wait;
+   throw Error('reservation failed');
+  }
+ });
+ const run = await ledger.begin('active', budgetLimits);
+ const reservation = assert.rejects(run.admit('tools', 1), /reservation failed/);
+ await entered.wait;
+ const restored = {modelCalls: 0, toolCalls: Number.MAX_SAFE_INTEGER};
+ const registering = ledger.begin('import', budgetLimits, restored);
+ await Promise.resolve();
+ assert.deepEqual(run.snapshot(), {modelCalls: 0, toolCalls: 0});
+ assert.equal(ledger.snapshot().toolCalls, 0);
+ release.open();
+ await reservation;
+ assert.deepEqual((await registering).snapshot(), restored);
+ assert.equal(await run.admit('tools', 1), undefined);
+});
+
+test('controller reports failed registration and cancellation during reservation without dispatching effects', async () => {
+ for (const failure of ['registration', 'cancellation']) {
+  const entered = signalGate(), release = signalGate();
+  const clock = new FakeClock();
+  const events: unknown[] = [];
+  const controller = new ExecutionController(clock, async event => {
+   events.push(event.type);
+   if (failure === 'registration' && event.type === 'budget.run') throw Error('write failed');
+   if (event.type === 'budget.reserved') {
+    entered.open();
+    await release.wait;
+   }
+  });
+  let effects = 0;
+  const task = runner(clock, []);
+  task.run = async ({attemptId, ledger}) => {
+   const run = await ledger.begin(attemptId, budgetLimits, restoredBudget);
+   const ticket = await run.admit('model', 1);
+   if (ticket) effects++;
+   return {status: 'completed', reason: 'done'};
+  };
+  const executing = controller.execute(plan, task);
+  if (failure === 'cancellation') {
+   await entered.wait;
+   controller.requestStop();
+   release.open();
+  }
+  const result = await executing;
+  assert.equal(result.reason, failure === 'registration' ? 'worker_failed' : 'cancelled');
+  assert.equal(result.counts.modelCalls, failure === 'registration' ? 0 : 2);
+  assert.equal(result.counts.toolCalls, failure === 'registration' ? 0 : 2);
+  assert.equal(events.filter(type => type === 'budget.reserved').length, failure === 'registration' ? 0 : 1);
+  assert.equal(effects, 0);
+ }
+});
