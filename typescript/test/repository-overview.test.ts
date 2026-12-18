@@ -21,7 +21,7 @@ test("entire overview requests select a public slug; coding requests keep their 
   for (const question of [url + " How about this repository", "Summarize " + url, "Write a brief overview of " + url, "What can you tell me about " + url + "?", "Could you describe " + url + "?", "介绍一下这个仓库 " + url,
         "Give me a quick overview of " + url, "Could you please give me a brief, high-level overview of " + url,
         "Please write a short overview of this repository: " + url, "Briefly describe this project: " + url, "Provide an overview of this public GitHub repo in plain English: " + url,
-        "请简单介绍一下这个项目 " + url, "What does " + url + " do?", "/repo " + url, url, "What does this repository do? " + url])
+        "请简单介绍一下这个项目 " + url, "介绍一下 " + url + "。", "What does " + url + " do?", "/repo " + url, url, "What does this repository do? " + url])
     assert.deepEqual(repositoryQuestion(question), {slug}, question);
   for (const task of ["Implement the algorithm from " + url, "Clone " + url + " and write a test", "Improve the README", "Write a summary of " + url + " to notes.md", "Can you fix the bug in my project using " + url + "?", "请修改本地代码，参考 " + url, "Give me a quick overview of " + url + " and then write it into notes.md"])
     assert.equal(repositoryQuestion(task), undefined, task);
@@ -311,12 +311,14 @@ test("MIX-1 comparison reads only named files, including plain skill mentions, w
     executionBoundary:{identity:{executionMode:"native-macos-public"},async start(){},async stop(){},cancel(){}}});
   t.after(()=>session.close());
   const cases = [
-    ["Compare guide.md with "+url, ["guide.md"]], ["How does local guide.md differ from "+url+"?", ["guide.md"]],
+    ["Compare guide.md with "+url, ["guide.md"]], ["How does guide.md compare with "+url+"?",["guide.md"]], ["How does local guide.md differ from "+url+"?", ["guide.md"]],
     ['Compare "docs/指南 guide.md" with '+url, ["docs/指南 guide.md"]], ["How does guide.md differ from "+url+"?", ["guide.md"]],
     ["Is the local file guide.md consistent with "+url+"?", ["guide.md"]],
     ["List discrepancies between local guide.md and "+url, ["guide.md"]],
     ["Write a comparison of guide.md and "+url,["guide.md"]],
     ["请对比本地 guide.md 和 "+url, ["guide.md"]], ["本地 guide.md 和 "+url+" 的区别大吗", ["guide.md"]],
+    ["Compare @.agents/skills/foo/ with "+url, files.slice(1,2)],
+    ["Compare @.agents/skills/foo/ and @write-great-skills\r with "+url, files.slice(1)],
     ["  本地的 @.agents/skills/foo/ and @write-great-skills\r  和"+url+" writing for agents skill的区别大吗", files.slice(1)],
     ["Compare protected.md with "+url, ["protected.md"]],
   ] as const;
@@ -457,7 +459,11 @@ test("MIX-2 remote filenames do not grant same-named local reads, even alongside
   const work=join(root,"work");
   await mkdir(work);
   await writeFile(join(work,"guide.md"),"named-local-file");
-  for(const path of ["README.md","CHANGELOG.md"]) await writeFile(join(work,path),"WORKSPACE_BODY_732");
+  const remoteFiles=["README.md","CHANGELOG.md","scope/package.json",".agents/skills/foo/SKILL.md",".agents/skills/bar/SKILL.md"];
+  for(const path of remoteFiles) {
+    await mkdir(join(work,path,".."),{recursive:true});
+    await writeFile(join(work,path),"WORKSPACE_BODY_732");
+  }
   const {adapter,faux}=scriptedAdapter();
   const read:RepositoryRead=async()=>Buffer.from("remote-source");
   const web=createWebFetch({mode:()=>"native-linux-public",repository:read,githubProxy:false,document:async()=>assert.fail()});
@@ -467,6 +473,12 @@ test("MIX-2 remote filenames do not grant same-named local reads, even alongside
     repository:{native:true,proxy:false,read}});
   t.after(()=>session.close());
   const remote=[
+    "In "+url+" compare the remote file @README.md and the remote file @guide.md",
+    "对比 "+url+" 仓库中的远程文件 @README.md 和 @guide.md",
+    "Compare the remote skill @.agents/skills/foo/ in "+url+" with its README.md",
+    "Compare @.agents/skills/foo/ and @bar in "+url,
+    "Compare @README.md and @guide.md with "+url,
+    "Compare @scope/package.json from "+url+" with the repository overview",
     "What are the differences between README.md and CHANGELOG.md inside "+url+"?",
     "In "+url+" compare README.md and CHANGELOG.md",
     "对比 "+url+" 中的 README.md 和 CHANGELOG.md",
@@ -481,13 +493,15 @@ test("MIX-2 remote filenames do not grant same-named local reads, even alongside
     "Compare @../guide.md and "+url, "Compare @~/guide.md with "+url,
     "Compare the project’s guide.md with "+url,"对比远端的 README.md 和 "+url,
   ];
-  const mixed=["Compare my local guide.md with the README.md in "+url,
+  const mixed=['Compare local guide.md with the remote file "@scope/package.json" in '+url,
+    "Compare local guide.md and @README.md from "+url,
+    "Compare my local guide.md with the README.md in "+url,
     "请对比本地 guide.md 和 "+url+" 中的 README.md", "In "+url+" compare README.md with my workspace file guide.md"];
   for (const [index,prompt] of [...remote,...mixed].entries()) {
     const id=(tag:string)=>({id:index+"-"+tag});
     faux.setResponses([
       response(call("web_fetch",{url:"https://api.github.com/repos/"+slug+"/readme"},id("api")),{stopReason:"tool_calls"}),
-      response(["README.md","CHANGELOG.md","guide.md"].map(path=>call("read",{path},id(path))),{stopReason:"tool_calls"}),
+      response([...remoteFiles,"guide.md"].map(path=>call("read",{path},id(path))),{stopReason:"tool_calls"}),
       response("done"),
     ]);
     const result=await session.runTask(prompt);
@@ -495,7 +509,7 @@ test("MIX-2 remote filenames do not grant same-named local reads, even alongside
     const {tools,messages}=faux.state.requests.at(-1)!.context;
     const local=index>=remote.length;
     assert.deepEqual(tools.map(tool=>tool.name).sort(),local?["read","web_fetch"]:["web_fetch"],prompt);
-    const data=JSON.stringify(messages.slice(-5));
+    const data=JSON.stringify(messages.slice(-remoteFiles.length-3));
     assert.equal(data.includes("named-local-file"),local,prompt);
     assert.doesNotMatch(data,/WORKSPACE_BODY_732/);
     assert.match(data,/remote-source/);
@@ -567,4 +581,59 @@ test("FLOW-1 model-selected hosts, paths and queries never reach readers during 
   faux.setResponses([response(fetch(forged[0]!),{stopReason:"tool_calls"}), response("done")]);
   assert.equal((await session.runTask("Which license does "+url+" use?")).status,"completed");
   assert.deepEqual(upstream,[forged[0]+" 0"]);
+});
+
+test("FLOW-1 URL boundaries preserve nested and Unicode queries without admitting a partial target",async t=>{
+  const {prepareAttachedTask,attachmentHash}=await import("../src/input/task-envelope.ts");
+  const {createWebFetch}=await import("../src/tools/web-fetch.ts");
+  const root=await mkdtemp(join(tmpdir(),"pan-comparison-url-"));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const {adapter,faux}=scriptedAdapter();
+  const upstream:string[]=[];
+  const read:RepositoryRead=async()=>{upstream.push("unexpected repository request");return metadata;};
+  const web=createWebFetch({mode:()=>"native-macos-public",repository:read,githubProxy:false,
+    document:async target=>{upstream.push(target.href);return {text:"fixture",finalUrl:target.href};}});
+  const text="private-fixture";
+  const session=new GeneralAgentSession({kernel:"native",adapter,tools:[web,{...web,name:"read",
+    validate:value=>({ok:true,value}),execute:async()=>({content:[{type:"text",text}]})}],
+    systemPrompt:"Compare.",memory:{archiveStore:await RunArchiveStore.open(join(root,"memory")),runbook:async()=>({content:"",revision:"sha256:"+"0".repeat(64)})},
+    executionBoundary:{identity:{executionMode:"native-macos-public"},async start(){},async stop(){},cancel(){}},
+    repository:{native:true,proxy:false,read}});
+  t.after(()=>session.close());
+  const generic="https://docs.example.org/u";
+  const cases=[
+    [url+"?q=sort(sum(x))&v=1",url+"?q=sort",'"','"'],
+    [generic+"?param=test(1(2))&tail=",generic+"?param=test","",""],
+    [url+"?param=test(1(2))&tail=",url+"?param=test","(",")"],
+    [generic+"?q=今年，去年",generic+"?q=今年",'"','"'],
+    [generic+"?q=本周。上周！哪天？",generic+"?q=本周","“","”"],
+    [generic+"?q=今年，去年&v=2",generic+"?q=今年","",""],
+    [generic+"?q=sort%28sum%28x%29%29&v=1",generic+"?q=sort","<",">"],
+    [generic+"?q="+"(".repeat(50)+"x"+")".repeat(50),generic+"?q=","[ref](",")"],
+    [generic+"?q=O'Reilly&filter=1",generic+"?q=O","'","'"],
+    [generic+"?q=x%2By&v=?",generic+"?q=x%2By","",""],
+  ] as const;
+  let serial=0;
+  for(const [target,prefix,left,right] of cases) for(const attached of [false,true]){
+    upstream.length=0;
+    const prompt=(target.endsWith("?")?"Is the ":"Compare ")+(attached?"attached":"local")+" guide.md "+
+      (target.endsWith("?")?"compatible with ":"with ")+left+target+right;
+    const task=attached?prepareAttachedTask(prompt,[{path:"guide.md",text,bytes:Buffer.byteLength(text),sha256:attachmentHash(text)}]):prompt;
+    const id=()=>({id:"literal-"+ ++serial});
+    const fetch=(url:string)=>call("web_fetch",{url},id());
+    faux.setResponses([
+      response(call("read",{path:"guide.md"},id()),{stopReason:"tool_calls"}),
+      context=>{
+        assert.match(JSON.stringify(context.messages.at(attached?-3:-1)?.content),/private-fixture/);
+        return response([fetch(target),fetch(prefix),fetch(target+text)],{stopReason:"tool_calls"});
+      },
+      response("done"),
+    ]);
+    const r=await session.runTask(task);
+    assert.equal(r.status,"completed",prompt);
+    assert.deepEqual(upstream,[new URL(target).href],prompt);
+    const {messages,tools}=faux.state.requests.at(-1)!.context;
+    assert.deepEqual(tools.map(t=>t.name).sort(),attached?["web_fetch"]:["read","web_fetch"]);
+    assert.deepEqual(messages.slice(-3).map(m=>m.role==="tool_result"&&m.isError),[false,true,true]);
+  }
 });
