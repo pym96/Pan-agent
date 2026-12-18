@@ -74,3 +74,48 @@ def goal(case):
     args=case['base'][:];args[1]='goal';args[args.index('--every')+1]='5s';args[args.index('--for')+1]='8s';args+=['--verifier',str(spec)]
     case['args']=args;case['verifier']=spec
     return case
+
+def archive_script(case, script, *args):
+    """Resolve the public archive API from the installed CLI's own package."""
+    result = subprocess.run(
+        ['node', '--input-type=module', '-e', 'import {RunArchiveStore} from "pan-agent";\n' + script, *args],
+        cwd=case['installed'].resolve().parents[1], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+@pytest.fixture
+def interrupted_seal(case):
+    """Stop after the fourth durable settlement, before publishing its seal."""
+    root = case['root']
+    events = archive_script(case, """
+        const [state, memory] = process.argv.slice(1);
+        const controller = await (await RunArchiveStore.open(state)).beginRun("loop");
+        const workers = await RunArchiveStore.open(memory);
+        const events = [];
+        for (let i = 1; i <= 4; i++) {
+            const attemptId = "tick-" + i, runId = "worker-" + i;
+            const writer = await workers.beginRun(runId);
+            const observation = {type:"run.started", runId};
+            events.push({type:"execution.attempt", attemptId, deadline:4000},
+                        {type:"worker.observation", attemptId, observation});
+            await writer.append(observation);
+            const result = {runId, status:"completed", reason:"assistant_completed"};
+            await writer.append({type:"run.terminal", ...result});
+            if (i < 4) {
+                await writer.settle("terminal", result.reason);
+                events.push({type:"execution.attempt_settled", attemptId, result:{...result, archiveSealed:true}});
+            } else {
+                await writer.append({type:"run.settled", settled_state:"terminal", reason:result.reason});
+                await writer.close();
+            }
+        }
+        const reason = "deadline_exceeded";
+        events.push({type:"execution.stop_requested", reason, at:4000},
+                    {type:"execution.stop_confirmed", confirmed:true},
+                    {type:"execution.terminal", reason});
+        for (const e of events) await controller.append(e);
+        await controller.settle("failed", reason);
+        console.log(JSON.stringify(events));
+    """, root/'state/archive', root/'memory/loop')
+    (root/'state/execution.json').write_text(json.dumps({'archiveRunId':'loop'}))
+    return case, events

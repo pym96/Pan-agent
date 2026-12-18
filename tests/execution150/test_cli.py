@@ -1,6 +1,6 @@
-import hashlib, json, os, signal, subprocess, time
+import hashlib, json, os, shutil, signal, subprocess, time
 import pytest
-from conftest import response, tool, verifier_heartbeat_command
+from conftest import archive_script, response, tool, verifier_heartbeat_command
 
 def terminal(events):
     return next(e for e in reversed(events) if e.get('type')=='execution.terminal')
@@ -14,8 +14,107 @@ def test_real_fixed_rate(case):
     assert terminal(events)['counts']['modelCalls']==4
     assert terminal(events)['reason']=='deadline_exceeded'
     assert next(e for e in events if e.get('type')=='execution.stop_latency')['ms']<=5000
-    assert list((case['root']/'state'/'archive'/'runs').glob('*/manifest.json'))
-    assert len(list((case['root']/'memory').glob('*/runs/*/manifest.json')))==4
+    assert_fixed_archives(case, events)
+
+def test_deadline_during_seal(interrupted_seal):
+    case, events = interrupted_seal
+    assert len(list((case['root']/'memory').glob('*/runs/*/manifest.json'))) == 3
+    assert_fixed_archives(case, events)
+    assert len(list((case['root']/'reopened/runs').glob('*/manifest.json'))) == 4
+
+@pytest.mark.parametrize('fault, expected', [
+    ('missing', 'worker identities'),
+    ('corrupt', 'ArchiveIntegrityError'),
+    ('incomplete', 'worker settlement'),
+    ('earlier', 'missing immediate seal'),
+])
+def test_reject_invalid_seal(interrupted_seal, fault, expected):
+    case, events = interrupted_seal
+    runs = case['root']/'memory/loop/runs'
+    last = runs/'worker-4/events.jsonl'
+    if fault == 'missing':
+        last.parent.rename(case['root']/'removed')
+    elif fault == 'corrupt':
+        path = runs/'worker-2/events.jsonl'
+        path.write_bytes(path.read_bytes().replace(b'run.started', b'run.changed'))
+    elif fault == 'incomplete':
+        last.write_bytes(b''.join(last.read_bytes().splitlines(keepends=True)[:-1]))
+    elif fault == 'earlier':
+        (runs/'worker-2/manifest.json').unlink()
+    with pytest.raises(AssertionError, match=expected):
+        assert_fixed_archives(case, events)
+
+def read_archives(case, directory):
+    return archive_script(case, """
+        const store = await RunArchiveStore.open(process.argv[1]);
+        const archives = {};
+        for (const {runId} of await store.listRuns()) {
+            archives[runId] = [await store.readManifest(runId), await store.readArchive(runId)];
+        }
+        console.log(JSON.stringify(archives));
+    """, directory.resolve())
+
+def assert_fixed_archives(case, events):
+    root = case['root']
+    controller = json.loads((root/'state/execution.json').read_text())['archiveRunId']
+    state = root/'state/archive'
+    assert list((state/'runs').iterdir()) == [state/'runs'/controller]
+    assert (state/'runs'/controller/'manifest.json').is_file()
+    seal, records = read_archives(case, state)[controller]
+    assert (seal['run_id'], seal['settled_state'], seal['settled_reason']) == (controller, 'failed', 'deadline_exceeded')
+    assert [{k:v for k,v in r.items() if k != 'atUtc'} for r in records[:-1]] == events
+    assert records[-1] == dict(type='run.settled', settled_state='failed', reason='deadline_exceeded')
+
+    def matching(kind):
+        return [e for e in events if e['type'] == kind]
+
+    attempts = matching('execution.attempt')
+    starts = [e for e in matching('worker.observation') if e['observation']['type'] == 'run.started']
+    ids = [e['observation']['runId'] for e in starts]
+    assert len(ids) == len(set(ids)) == 4
+    assert len({e['attemptId'] for e in attempts}) == 4
+    assert [e['attemptId'] for e in starts] == [e['attemptId'] for e in attempts]
+    memory = root/'memory'/controller
+    assert set((root/'memory').glob('*/runs/*')) == {memory/'runs'/i for i in ids}, 'worker identities'
+
+    # Only the last attempt can be interrupted between durable settlement and seal.
+    settled = matching('execution.attempt_settled')
+    assert len(settled) in (3, 4)
+    for i, event in enumerate(settled):
+        assert event['attemptId'] == attempts[i]['attemptId']
+        result = event['result']
+        assert result['runId'] == ids[i] and result['archiveSealed'] is True
+        assert (result['status'], result['reason']) == ('completed', 'assistant_completed')
+        assert (memory/'runs'/ids[i]/'manifest.json').is_file(), 'missing immediate seal'
+    if len(settled) == 3:
+        stop, = matching('execution.stop_requested')
+        confirmed, = matching('execution.stop_confirmed')
+        assert stop['reason'] == terminal(events)['reason'] == 'deadline_exceeded'
+        assert stop['at'] >= attempts[-1]['deadline'] and confirmed['confirmed'] is True
+        assert events.index(starts[-1]) < events.index(stop) < events.index(confirmed) < events.index(terminal(events))
+
+    # Keep the raw evidence, including any unpublished seal.
+    assert_worker_reopen(case, shutil.copytree(memory, root/'reopened'), ids)
+
+def assert_worker_reopen(case, copy, ids):
+    def snapshot():
+        return {p: p.read_bytes() for p in copy.glob('runs/*/*.json*')}
+
+    before = snapshot()
+    for _ in range(2):
+        archives = read_archives(case, copy)
+        assert set(archives) == set(ids)
+        for run_id, (seal, records) in archives.items():
+            assert seal['run_id'] == run_id
+            assert (seal['settled_state'], seal['settled_reason']) == ('terminal', 'assistant_completed'), 'worker settlement'
+            assert records[0]['type'] == 'run.started' and records[0]['runId'] == run_id
+            assert records[-2] == dict(type='run.terminal', runId=run_id, status='completed', reason='assistant_completed')
+            assert records[-1] == dict(type='run.settled', settled_state='terminal', reason='assistant_completed')
+        after = snapshot()
+        # Only the first open can add the fourth seal. Never replace existing bytes.
+        final_seal = copy/'runs'/ids[-1]/'manifest.json'
+        before.setdefault(final_seal, after[final_seal])
+        assert before == after
 
 @pytest.mark.parametrize('value',['0s','-1s','NaNs','999999999999h'])
 def test_invalid_has_no_effects(case,value):
