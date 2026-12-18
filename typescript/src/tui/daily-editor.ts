@@ -1,40 +1,54 @@
 /** External terminal text is reversible. LF is only admitted by framed displays. */
+const unsafePoint = /[\\\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\p{Cs}]/u;
+const unsafePoints = new RegExp(unsafePoint, 'gu');
 export function terminalText(value: string): string {
-	return Array.from(value, escapePoint).join("");
-}
-function escapePoint(point: string): string {
-	const n = point.codePointAt(0)!;
-	if (point === "\\") return "\\\\";
-	if (n < 32 || (n >= 127 && n <= 159) || (n >= 0x202a && n <= 0x202e)
-		|| (n >= 0x2066 && n <= 0x2069) || n === 0x2028 || n === 0x2029
-		|| (n >= 0xd800 && n <= 0xdfff)) return `\\u${n.toString(16).padStart(4, "0")}`;
-	return point;
+ return value.replace(unsafePoints, point => point === '\\' ? '\\\\' : '\\u' + point.codePointAt(0)!.toString(16).padStart(4,'0'));
 }
 export function identifierPreview(value: string): string {
-	const tokens = Array.from(value, escapePoint);
-	let length = 0, result = "";
-	for (const token of tokens) {
-		const size = Array.from(token).length;
-		if (length + size > 80) return result + "…";
-		result += token; length += size;
-	}
-	return result;
+ let length = 0, result = '';
+ for (const point of value) {
+  const token = terminalText(point);
+  const size = token === point ? 1 : token.length;
+  if (length + size > 80) return result + '…';
+  result += token; length += size;
+ }
+ return result;
 }
 const segmenter = new Intl.Segmenter('en', {granularity:'grapheme'});
-export const graphemes = (s:string):string[] => [...segmenter.segment(s)].map(x=>x.segment);
+export function graphemes(s:string):string[] {
+ // Printable ASCII has no combining characters or CRLF pairs.
+ return /^[ -~]*$/.test(s) ? s.split('') : Array.from(segmenter.segment(s), g=>g.segment);
+}
+/** Input is one source grapheme. Escaping can expand it or change its boundaries. */
+export function displayGraphemes(g:string):string[] {
+ return unsafePoint.test(g) ? graphemes(terminalText(g)) : [g];
+}
 export function width(s:string):number {
+ if (s.length===1 && s.charCodeAt(0)<128) return 1;
  if (!s || /^\p{Mark}+$/u.test(s)) return 0;
  return /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3|[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe6f\uff00-\uff60]/u.test(s)?2:1;
 }
 export function clipCells(s:string,cells:number):{text:string;used:number} {
- let value='',used=0;for(const g of graphemes(s)){if(used+width(g)>cells)break;value+=g;used+=width(g);}return {text:value,used};
+ let value='',used=0;
+ for(const g of graphemes(s)){
+  const size=width(g);
+  if(used+size>cells)break;
+  value+=g;used+=size;
+ }
+ return {text:value,used};
 }
 export function clip(s:string,cells:number):string {
  return clipCells(s,cells).text;
 }
 export function wrap(s:string,columns:number):string[] {
  const lines:string[]=[''];let used=0;
- for(const g of graphemes(s)) {if(g==='\n'){lines.push('');used=0;continue;}if(used+width(g)>columns){lines.push('');used=0;}lines[lines.length-1]+=g;used+=width(g);}return lines;
+ for(const g of graphemes(s)){
+  if(g==='\n'){lines.push('');used=0;continue;}
+  const size=width(g);
+  if(used+size>columns){lines.push('');used=0;}
+  lines[lines.length-1]+=g;used+=size;
+ }
+ return lines;
 }
 function lowerBound(sorted:ArrayLike<number>, value:number):number {
  let lo=0, hi=sorted.length;
@@ -158,7 +172,7 @@ export class DailyEditor {
   for(let i=1;i<this.boundaries.length;i++){
    const g=this.draft.slice(this.boundaries[i-1],this.boundaries[i]);
    if(g.endsWith('\n')){row++;col=0;}
-   else for(const visible of graphemes(terminalText(g))){
+   else for(const visible of displayGraphemes(g)){
     const cells=width(visible);
     if(col+cells>columns){row++;col=0;}
     col+=cells;
@@ -191,7 +205,12 @@ export function sourceRows(text:string,columns:number):{text:string;start:number
  const rows=[{text:'',start:0,end:0}];let cells=0;
  graphemes(text).forEach((g,offset)=>{
   if(g==='\n'){rows[rows.length-1]!.end=offset+1;rows.push({text:'',start:offset+1,end:offset+1});cells=0;return;}
-  for(const visible of graphemes(terminalText(g==='\r\n'?'\r':g))){if(cells+width(visible)>columns){rows.push({text:'',start:offset,end:offset});cells=0;}const row=rows[rows.length-1]!;row.text+=visible;row.end=offset+1;cells+=width(visible);}
+  for(const visible of displayGraphemes(g==='\r\n'?'\r':g)){
+   const size=width(visible);
+   if(cells+size>columns){rows.push({text:'',start:offset,end:offset});cells=0;}
+   const row=rows[rows.length-1]!;
+   row.text+=visible;row.end=offset+1;cells+=size;
+  }
   if(g==='\r\n'){rows.push({text:'',start:offset+1,end:offset+1});cells=0;}
  });return rows;
 }

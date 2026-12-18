@@ -7,7 +7,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { markdownRows, paintMarkdown } from '../src/tui/markdown.ts';
-import { width, graphemes, wrap } from '../src/tui/daily-editor.ts';
+import { width, graphemes, wrap, terminalText } from '../src/tui/daily-editor.ts';
 import { DailyWorkspace } from '../src/tui/daily-workspace.ts';
 import { createCompactPresentation } from '../src/tui/presentation.ts';
 import type { TuiOptions } from '../src/tui/tui.ts';
@@ -30,6 +30,28 @@ test('cell-aware wrapping keeps CJK/emoji/code intact, source anchors ordered, a
   assert.ok(rendered.includes('中👩‍💻🇨🇳1️⃣'.repeat(60)));
  }
 });
+test('expanded escapes retain source offsets, styles and adjacent combining marks',()=>{
+ const rows=markdownRows('**a\\\u0301**\r\n👩‍💻🇨🇦',1);
+ assert.deepEqual(rows.map(r=>[r.text,r.start,r.end]),[
+  ['a',0,3],['\\',3,4],['\\\u0301',3,4],
+  ['\\',6,7],['u',6,7],['0',6,7],['0',6,7],['0',6,7],['d',6,8],
+  ['👩‍💻',8,9],['🇨🇦',9,11],
+ ]);
+ assert.deepEqual(rows.slice(0,3).map(r=>r.cells[0]?.style),['bold','bold','bold']);
+ assert.deepEqual(paintMarkdown(rows[2]!.cells,1,true),{text:'\x1b[22;39m\x1b[1m\\\u0301\x1b[22;39m',used:1});
+ assert.deepEqual(paintMarkdown(rows.at(-1)!.cells,1,false),{text:'',used:0});
+ assert.deepEqual(paintMarkdown(rows.at(-1)!.cells,2,false),{text:'🇨🇦',used:2});
+ const control=markdownRows('\x1b\u0301',Infinity)[0]!;
+ assert.deepEqual(control.cells.map(c=>c.text),['\\','u','0','0','1','b','\u0301']);
+});
+
+test('terminal escapes preserve valid surrogate pairs and cover every unsafe range',()=>{
+ const input='\x00\x1f \\~\x7f\x9f\xa0\u2027\u2028\u202e\u202f\u2065\u2066\u2069\u206a\ud800👩‍💻\udfff';
+ const safe='\\u0000\\u001f \\\\~\\u007f\\u009f\xa0\u2027\\u2028\\u202e\u202f\u2065\\u2066\\u2069\u206a\\ud800👩‍💻\\udfff';
+ assert.equal(terminalText(input),safe);
+ for(const cols of [1,2,40,80,Infinity])assert.equal(markdownRows(input,cols).map(r=>r.text).join(''),safe);
+});
+
 function fixture(extra:Partial<TuiOptions>={}){
  const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode(v:boolean){this.isRaw=v;}});
  const output=Object.assign(new PassThrough(),{isTTY:true,columns:80,rows:35});let frame='';output.on('data',b=>{frame+=String(b);});
@@ -91,6 +113,14 @@ test('sealed replay scrolls every wrapped Markdown row with terminal keys and cl
   f.input.write('\x1b[5~');checkBody(expected,Math.max(0,end-6));
   f.input.write('\x1b[6~');checkBody(expected,Math.min(end,Math.max(0,end-6)+5));
  }
+ view.offset=0;
+ view.assistantText='Changed answer';
+ f.ui.draw();
+ assert.match(frame,/Changed answer/);
+ assert.doesNotMatch(frame,/Recovery report/);
+ view.assistantText=answer;
+ f.ui.draw();
+ assert.match(frame,/Recovery report/);
  assert.deepEqual(await store.readArchive('r'),records);
  assert.equal(f.requests(),0);
 });

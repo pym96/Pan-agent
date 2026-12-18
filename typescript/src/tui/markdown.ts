@@ -1,5 +1,4 @@
-import { terminalText } from './presentation.ts';
-import { graphemes, width } from './daily-editor.ts';
+import { displayGraphemes, graphemes, width } from './daily-editor.ts';
 
 export type MarkdownStyle = 'heading' | 'bold' | 'code' | 'fence';
 export type StyledCell = { text: string; style?: MarkdownStyle };
@@ -33,7 +32,7 @@ export function markdownRows(source: string, columns: number): MarkdownRow[] {
   }
   let row:MarkdownRow={text:'',start:base,end:base,cells:[]}, used=0;
   for(const glyph of content) {
-   for(const text of graphemes(terminalText(glyph.text))) {
+   for(const text of displayGraphemes(glyph.text)) {
     const size=width(text);
     if(used+size>Math.max(1,columns)&&row.cells.length) {result.push(row);row={text:'',start:glyph.offset,end:glyph.offset,cells:[]};used=0;}
     row.text+=text;row.cells.push({text,style:glyph.style});row.end=Math.max(row.end,glyph.offset+1);used+=size;
@@ -65,9 +64,10 @@ export function paintMarkdown(cells:readonly StyledCell[],columns:number,color:b
  let text='',used=0;let previous:MarkdownStyle|undefined;
  const styles:Record<MarkdownStyle,string>={heading:'\x1b[1;36m',bold:'\x1b[1m',code:'\x1b[36m',fence:'\x1b[2m'};
  for(const cell of cells) {
-  if(used+width(cell.text)>columns)break;
+  const size=width(cell.text);
+  if(used+size>columns)break;
   if(color&&cell.style!==previous){text+='\x1b[22;39m';if(cell.style)text+=styles[cell.style];previous=cell.style;}
-  text+=cell.text;used+=width(cell.text);
+  text+=cell.text;used+=size;
  }
  if(color&&previous)text+='\x1b[22;39m';
  return {text,used};
