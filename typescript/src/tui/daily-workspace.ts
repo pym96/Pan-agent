@@ -263,7 +263,9 @@ export class DailyWorkspace {
  }
  private progress(event:SessionProgress):void {if(!this.active)return;this.turnText+=event.text;this.active.text=this.turnText;this.draw();}
  private settle(result:TaskRunResult):void {
-  if(result.status!=='completed' && result.toolCalls>0){
+  const activity=this.activityEntry && this.activities.get(this.activityEntry);
+  if(result.status!=='completed' && result.toolCalls>0 &&
+    !(activity?.runId===result.runId && activity.confirmedReadOnly(result.toolCalls))){
    this.entries.push({role:'Notice',status:'Check prior effects',text:`${result.toolCalls} admitted tool call(s). Inspect :replay ${result.runId} and the workspace before submitting another task. Pan has not retried these actions.`});
   }
   if(this.active){if(result.finalText)this.active.text=result.finalText;this.active.status=result.status==='completed'?'Completed':`Partial response · ${terminalText(result.status)}`;this.active=undefined;}this.notice=result.status==='completed'?'Completed · next draft Not submitted':`Partial response · ${terminalText(result.status)}`;this.draw();}

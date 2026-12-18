@@ -547,7 +547,7 @@ export class NativeLinuxSandbox {
       );
       this.prefix = prefix;
       this.options.notify?.(
-        "NATIVE LINUX SANDBOX " + (this.broker ? "bounded GET" : "offline") + " policy=" + this.policyHash,
+        "NATIVE LINUX SANDBOX " + (this.broker ? "bounded GET" : "offline") + " · policy in :details",
       );
     } catch (error) {
       this.broker?.close();

@@ -160,7 +160,7 @@ export class NativeMacSandbox {
   writeFileSync(join(directory,'policy.sb'),profile,{flag:'wx',mode:0o600});
   writeFileSync(join(directory,'identity.json'),JSON.stringify(this.identity,null,2)+'\n',{flag:'wx',mode:0o600});
   if(this.cancelled){await this.stop('cancelled_during_setup');throw Error('native_sandbox_cancelled');}
-  this.options.notify?.('NATIVE MACOS SANDBOX '+(this.broker?'bounded GET':'offline')+' policy='+this.policyHash);
+  this.options.notify?.('NATIVE MACOS SANDBOX '+(this.broker?'bounded GET':'offline')+' · policy in :details');
   }catch(error){this.profile=undefined;this.broker?.close();this.broker=undefined;rmSync(this.temporary,{recursive:true,force:true});throw error;}
  }
  cancel():void{this.options.credentialGrant?.expire();this.cancelled=true;this.broker?.close();for(const controller of this.controllers)controller.abort();}

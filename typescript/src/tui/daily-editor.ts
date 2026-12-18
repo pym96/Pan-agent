@@ -1,4 +1,25 @@
-import { terminalText } from './presentation.ts';
+/** External terminal text is reversible. LF is only admitted by framed displays. */
+export function terminalText(value: string): string {
+	return Array.from(value, escapePoint).join("");
+}
+function escapePoint(point: string): string {
+	const n = point.codePointAt(0)!;
+	if (point === "\\") return "\\\\";
+	if (n < 32 || (n >= 127 && n <= 159) || (n >= 0x202a && n <= 0x202e)
+		|| (n >= 0x2066 && n <= 0x2069) || n === 0x2028 || n === 0x2029
+		|| (n >= 0xd800 && n <= 0xdfff)) return `\\u${n.toString(16).padStart(4, "0")}`;
+	return point;
+}
+export function identifierPreview(value: string): string {
+	const tokens = Array.from(value, escapePoint);
+	let length = 0, result = "";
+	for (const token of tokens) {
+		const size = Array.from(token).length;
+		if (length + size > 80) return result + "…";
+		result += token; length += size;
+	}
+	return result;
+}
 const segmenter = new Intl.Segmenter('en', {granularity:'grapheme'});
 export const graphemes = (s:string):string[] => [...segmenter.segment(s)].map(x=>x.segment);
 export function width(s:string):number {

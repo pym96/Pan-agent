@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { terminalText } from './presentation.ts';
+import { terminalText } from './daily-editor.ts';
 
 type Call = { id: string; name: string; label: string; resultText?: string; status: 'Running'|'Returned'|'Error' };
 /** Display-only state. Retains labels and the public result text exposed by :details. */
@@ -7,7 +7,7 @@ export class ToolActivity {
  readonly calls: Call[] = [];
  private readonly byId = new Map<string, Call>();
  private firstRunning = 0;
- private completed = 0;
+ private settled = 0;
  private failed = 0;
  private invalid = false;
  private latest?: Call;
@@ -30,7 +30,7 @@ export class ToolActivity {
    if(!previous||previous.name!==event.toolName||previous.status!=='Running'||typeof event.isError!=='boolean'){this.invalid=true;return;}
    previous.status=event.isError?'Error':'Returned';this.latest=previous;
    if(typeof event.text==='string')previous.resultText=event.text;
-   this.completed++;
+   this.settled++;
    if(event.isError)this.failed++;
    // Settlements may arrive in any order. Each finished slot is skipped only once.
    while(this.firstRunning < this.calls.length && this.calls[this.firstRunning]!.status !== 'Running'){
@@ -38,11 +38,18 @@ export class ToolActivity {
    }
   }
  }
- seal(): void {if(this.completed !== this.calls.length)this.invalid=true;}
+ seal(): void {if(this.settled !== this.calls.length)this.invalid=true;}
+ confirmedReadOnly(admitted: number): boolean {
+  return !this.invalid && admitted === this.settled && admitted === this.calls.length &&
+    this.calls.every(call => call.name === 'read' || call.name === 'web_fetch');
+ }
+ get outcomes(): string {
+  return this.invalid ? 'Activity unavailable · inconsistent records' : `${this.settled - this.failed} succeeded · ${this.failed} failed`;
+ }
  get summary(): string {
   if(this.invalid)return 'Activity unavailable · inconsistent records · View activity';
   const running=this.calls[this.firstRunning];
-  return running?`running ${terminalText(running.name)} · ${this.completed} completed · ${this.failed} failed · View activity`:`${this.completed} completed · ${this.failed} failed · latest ${this.latest?.label??'unavailable'} · View activity`;
+  return running?`running ${terminalText(running.name)} · ${this.outcomes} · View activity`:`${this.outcomes} · latest ${this.latest?.label??'unavailable'} · View activity`;
  }
  get lines(): string[] {
   if(this.invalid)return ['Activity unavailable · inconsistent records'];

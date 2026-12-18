@@ -1,29 +1,10 @@
+import { ToolActivity } from "./tool-activity.ts";
 import { decodeAttachedTask } from "../input/task-envelope.ts";
 import type { SessionProgress } from "../runtime/agent-kernel.ts";
 import type { SessionObservation, TaskRunResult } from "../runtime/session.ts";
 
-/** External terminal text is reversible. LF is only admitted by framed(). */
-export function terminalText(value: string): string {
-	return Array.from(value, escapePoint).join("");
-}
-function escapePoint(point: string): string {
-	const n = point.codePointAt(0)!;
-	if (point === "\\") return "\\\\";
-	if (n < 32 || (n >= 127 && n <= 159) || (n >= 0x202a && n <= 0x202e)
-		|| (n >= 0x2066 && n <= 0x2069) || n === 0x2028 || n === 0x2029
-		|| (n >= 0xd800 && n <= 0xdfff)) return `\\u${n.toString(16).padStart(4, "0")}`;
-	return point;
-}
-export function identifierPreview(value: string): string {
-	const tokens = Array.from(value, escapePoint);
-	let length = 0, result = "";
-	for (const token of tokens) {
-		const size = Array.from(token).length;
-		if (length + size > 80) return result + "…";
-		result += token; length += size;
-	}
-	return result;
-}
+import { terminalText, identifierPreview } from "./daily-editor.ts";
+export { terminalText, identifierPreview };
 export function framed(label: string, text: string): string[] {
 	return [label, ...text.split("\n").map(line => `│ ${terminalText(line)}`), "└─"];
 }
@@ -119,15 +100,22 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 		if (record.type === "tool.started") write(`  · ${terminalText(str(record.toolName))} ${identifierPreview(identifier(record))} · Waiting for tool · :details`);
 		if (record.type === "tool.settled") write(`  ${record.isError === true ? "✗ Error" : "✓ Returned"} ${terminalText(str(record.toolName))} · :details`);
 	}
+	function toolActivity(): ToolActivity {
+		const tools = new ToolActivity(selectedId ?? "");
+		for (const record of records) tools.observe(record);
+		return tools;
+	}
 	function summary(): void {
+		const tools = toolActivity();
 		const terminal = [...records].reverse().find(record => record.type === "run.terminal");
 		const seal = [...records].reverse().find(record => record.type === "run.settled");
 		const status = result?.status ?? terminal?.status ?? seal?.settled_state;
 		const finalText = result?.finalText ?? str([...records].reverse().find(record => (record.type === "model.turn_settled" && !record.failure || record.type === "repository.overview"))?.text ?? "");
 		if (finalText && (archived || finalText !== renderedAccepted)) emit(framed(status === "completed" ? "Final answer" : "Partial response (task incomplete)", finalText));
 		if (!archived && status !== "completed" && renderedAccepted && !transientFailed) write("Partial response — Run not completed");
-		write(`${disposition(status)} (${terminalText(str(status))}) · Model calls ${result?.modelCalls ?? missing} · Tool results ${count("tool.settled")} · :details for details`);
-		if (!archived && status !== "completed" && (result?.toolCalls??0)>0) write(`Check prior effects in the workspace and :replay ${terminalText(str(selectedId))} before submitting again. Pan has not retried these actions.`);
+		write(`${disposition(status)} (${terminalText(str(status))}) · Model calls ${result?.modelCalls ?? missing} · Tool results ${count("tool.settled")} · ${tools.outcomes} · :details for details`);
+		if (!archived && status !== "completed" && result && result.toolCalls > 0 &&
+			(result.runId !== selectedId || !tools.confirmedReadOnly(result.toolCalls))) write(`Check prior effects in the workspace and :replay ${terminalText(str(selectedId))} before submitting again. Pan has not retried these actions.`);
   if (status !== "completed") emit(framed("Terminal reason", str(result?.reason ?? terminal?.reason ?? seal?.reason)));
 	}
 	return {
@@ -171,6 +159,9 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 			line(`Run details ${terminalText(selectedId)} · ${archived ? "archived" : "live"}`);
 			line(`Admitted tool calls ${result?.toolCalls ?? missing} · Tool start events ${count("tool.started")} · Tool results ${count("tool.settled")}`);
 			line(`Model calls ${result?.modelCalls ?? missing} · Model start events ${count("model.turn_started")} · Model result events ${count("model.turn_settled")}`);
+			line(toolActivity().outcomes);
+			const policyHash = result?.policyHash ?? records.find(record => record.type === "execution.boundary")?.policyHash;
+			if (typeof policyHash === "string" && /^[a-f0-9]{64}$/.test(policyHash)) field("Sandbox policy SHA-256", policyHash);
 			for (const record of records) {
 				switch (record.type) {
 					case "run.started":

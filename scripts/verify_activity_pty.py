@@ -46,10 +46,10 @@ try:
  for _ in range(3):
   wait(lambda s:s.get('overlay',{}).get('title')=='Approval required');send('\x1b[B\r')
  wait(lambda s:s.get('phase')=='idle' and s.get('exchanges')==2)
- tail=capture('default-tail-120');assert 'Tools · Activity' in tail and '12 completed · 3 failed' in tail
+ tail=capture('default-tail-120');assert 'Tools · Activity' in tail and '9 succeeded · 3 failed' in tail
  send('\x1b[5~');send('\x1b[5~');normal=capture('default-120')
  s=state();digests=[e for e in s['entries'] if e['role']=='Tool'];assert len(digests)==1 and digests[0]['status']=='Activity',digests
- assert digests[0]['text']=='12 completed · 3 failed · latest bash · View activity',digests
+ assert digests[0]['text']=='9 succeeded · 3 failed · latest bash · View activity',digests
  assert len([e for e in s['observations'] if e['type']=='tool.started'])==12
  before=archive_hash();send('retained draft');send('\t');send('\r');wait(lambda s:s.get('overlay',{}).get('title')=='Tool activity · view only')
  overlay=capture('activity-120');assert len(state()['overlay']['lines'])==12
@@ -58,7 +58,7 @@ try:
  send('\r');assert state()['focus']=='transcript' and state()['draft']=='retained draft'
  resize(40,12);capture('default-40');send('\r');capture('activity-40');send('\x07');assert state()['draft']=='retained draft'
  resize(120,40);send('\x07');send('\x15');send(':replay '+s['runId']+'\n');wait(lambda s:any('REPLAY' in line for line in s.get('overlay',{}).get('lines',[])))
- replay=capture('replay-120');assert '12 completed · 3 failed' in replay and 'ACTIVITY_FINAL_OK' in replay
+ replay=capture('replay-120');assert '9 succeeded · 3 failed' in replay and 'ACTIVITY_FINAL_OK' in replay
  assert not any('HIDDEN_' in line for line in state()['overlay']['lines'])
  assert archive_hash()==before,'view operations changed archive files'
  assert state()['exchanges']==2,'view operations exchanged with model'

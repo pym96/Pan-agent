@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AgentTool } from "../protocol/agent-tool.ts";
 import { Denied, documentUrl, ProxyTransportError, UpstreamHttpError, validRepository } from "../sandbox/native/network.ts";
 import { repositoryOverview, type RepositoryRead } from "../runtime/repository-overview.ts";
@@ -25,6 +26,10 @@ function boundedRepositoryText(input: string, offset: number): DocumentWindow {
 }
 
 export function createWebFetch(reader: DocumentReader): AgentTool {
+  // NativeKernel gives each task its own signal and settles calls serially. Retain
+  // progress only. The full result already exists in the model's current context.
+  type Progress = {nextOffset?: number; prefix: boolean};
+  const pages = new WeakMap<AbortSignal, Map<string, Progress>>();
   return {
     name: "web_fetch", description,
     parameters: {
@@ -50,6 +55,7 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
       const signal = AbortSignal.any([cancelled, AbortSignal.timeout(15000)]);
       const url = documentUrl(args.url);
       const offset = typeof args.offset === "number" ? args.offset : 0;
+      const key = createHash("sha256").update(JSON.stringify([mode, url.href, offset])).digest("hex");
       const repositoryTransport = () => reader.repositoryTransport?.() ?? (reader.githubProxy ? "github-loopback-proxy" : "native-public-get");
       const document = async (source: URL, notice?: string) => {
         const doc = await reader.document(source, signal, offset);
@@ -92,6 +98,15 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
       let abort!: () => void;
       try {
         signal.throwIfAborted();
+        const prior = pages.get(cancelled)?.get(key);
+        if (prior) {
+          const action = prior.nextOffset !== undefined ? "Use the same URL with offset " + prior.nextOffset + " to continue."
+            : prior.prefix ? "End of the available GitHub README prefix." : "End of document.";
+          return {content:[{type:"text", text:JSON.stringify({
+            requestedUrl:url.href, offset, nextOffset:prior.nextOffset,
+            notice:"Already read this page in this task. Use the earlier result. " + action,
+          })}]};
+        }
         // DNS may still be settling at cancellation. The transport rechecks before dialing.
         const stopped = new Promise<never>((_, reject) => {
           abort = () => reject(signal.reason);
@@ -107,6 +122,10 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
           ...("notice" in result && result.notice ? {notice:result.notice} : {}),
           untrustedDocument: text,
         });
+        signal.throwIfAborted();
+        const seen = pages.get(cancelled) ?? new Map<string, Progress>();
+        seen.set(key, {nextOffset:result.nextOffset, prefix:!!prefix});
+        pages.set(cancelled, seen);
         return {content: [{type: "text", text: content}], details: {source: result.source, transport: result.transport, truncated}};
       } catch (error) {
         const message = cancelled.aborted ? "cancelled" : signal.aborted ? "timed out" :

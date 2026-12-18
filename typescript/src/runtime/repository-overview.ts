@@ -3,7 +3,7 @@ import { documentUrl, Denied, ProxyTransportError, UpstreamHttpError, validRepos
 import { EMPTY_USAGE, type KernelRunResult } from "./agent-kernel.ts";
 
 export type RepositoryRead = (slug: string, part: RepositoryPart, signal: AbortSignal) => Promise<Buffer>;
-export interface RepositoryQuestion { slug?: string; problem?: string; modelRead?: true; }
+export interface RepositoryQuestion { slug?: string; problem?: string; modelRead?: true; localPaths?: readonly string[]; }
 const usage = "Use /repo https://github.com/OWNER/REPO with the public repository root URL, without credentials, a query or a fragment.";
 
 // Only operator submissions reach this router. Recognizable instructions to change local code
@@ -31,28 +31,62 @@ function broadOverview(words: string): boolean {
   return overview.test(subject) || explain.test(subject) || purpose.test(subject) || chinese.test(subject);
 }
 
+const urlPattern = /https?:\/\/[^\s<>()，。！？]+/gi;
+const comparison = /\b(?:compar(?:e|ing|ison|ed|isons)|contrast|versus|vs|diff|differ(?:s|ent|ences?|entiate)?|similar(?:ities)?|same|match(?:es)?|align(?:s)?|stack up)\b|比较|对比|对照|区别|差异|差别|差距|相比|不同|相同|相似|一样|一致/i;
+const localSource = /\b(?:local|workspace|my|our)\b|本地|工作区|当前目录|@/i;
+
+// Only operator text outside URLs can name a workspace document. No discovery,
+// implicit attachment, directory listing or expansion of home paths.
+function comparisonPaths(words: string, links: number): string[] {
+  const paths = new Set<string>();
+  const explicit = localSource.test(words);
+  if (!explicit && (links > 1 || /\b(?:in|on|of|at)\s*[?.!]*$/i.test(words))) return [];
+  const quoted: string[] = [];
+  const remaining = words.replace(/["\x60“]([^"\x60“”\r\n]+)["\x60”]/gu, (_, path: string) => {
+    quoted.push(path);
+    return " ";
+  });
+  const tokens = remaining.split(/[\s,;:!?，。；：！？、"'“”‘’()\[\]<>「」\x60]+/u);
+  for (const token of [...tokens, ...quoted]) {
+    const raw = token.replace(/^(?:请)?(?:对比|比较|对照)?(?:本地的?|工作区的?)?(?=[@a-zA-Z.])/u,"")
+      .replace(/(?:和|与|跟|的区别|的差异)$/u,"").replace(/\.$/,"");
+    const mention = raw.startsWith("@");
+    let path = (mention ? raw.slice(1) : raw).replace(/^\.\//,"");
+    if (!path || !/^[\p{L}\p{N}_.+/ -]+$/u.test(path)) continue;
+    if (mention && path.endsWith("/")) path += "SKILL.md";
+    else if (mention && /^[\w-]+$/u.test(path) && /skill/i.test(words)) path = ".agents/skills/" + path + "/SKILL.md";
+    else if (!mention && !path.includes("/") && !/\.[a-zA-Z][\w-]*$/.test(path) && !(explicit && /^(?:README|LICENSE|Makefile)$/i.test(path))) continue;
+    if (path.split("/").some(part => !part || part === "." || part === "..")) continue;
+    paths.add(path);
+  }
+  return [...paths];
+}
+
 export function repositoryQuestion(task: string): RepositoryQuestion | undefined {
   const attached = decodeAttachedTask(task);
   const prompt = (attached?.prompt ?? task).trim();
   const explicit = /^\/repo(?:\s|$)/i.test(prompt);
-  const links = prompt.match(/https?:\/\/[^\s<>()，。！？]+/gi) ?? [];
-  const link = links[0];
+  const links = prompt.match(urlPattern) ?? [];
+  const link = links.find(raw => /^https?:\/\/[^/?#]*github\.com/i.test(raw));
   if (!explicit) {
-    if (!link || !/^https?:\/\/[^/?#]*github\.com/i.test(link)) return;
-    const words = prompt.replace(link, " ").replace(/^[\s:：<>，。,.!?！？-]+|[\s:：<>，。,.!?！？-]+$/g, "").trim();
+    if (!link) return;
+    const prose = prompt.replace(urlPattern, " ");
+    const words = prose.replace(/^[\s:：<>，。,.!?！？-]+|[\s:：<>，。,.!?！？-]+$/g, "").trim();
     // "Write a summary" requests a response unless the operator also names a local output.
     const proseRequest = /\bwrite (?:an? )?(?:(?:very|short|brief|quick|detailed|general|high[- ]level|concise|simple)[ ,]+)*(?:summary|overview|description|review)\b/i;
     const localOutput = /\b(?:file|workspace|save|write to)\b|\.(?:md|txt|json)\b/i;
-    const action = localOutput.test(words) ? words : words.replace(proseRequest, "summarize");
+    const request = /\b(?:to|into)\s+\S+\.\w+\b/i.test(words) ? words : words.replace(/\bwrite (?:a )?(?:brief )?comparison\b/i,"compare");
+    const action = localOutput.test(request) ? request : request.replace(proseRequest, "summarize");
     const broad = broadOverview(words);
     if ((!broad || localOutput.test(words)) && (codingVerb.test(action) || chineseCoding.test(action))) return;
-    if (words && !broad && !overviewWords.test(action) && !questionWords.test(words) && !/[?？]\s*$/.test(prompt)) return;
+    const comparing = comparison.test(prose);
+    if (!comparing && words && !broad && !overviewWords.test(action) && !questionWords.test(words) && !/[?？]\s*$/.test(prompt)) return;
     // A terminal question mark in an interrogative sentence can be punctuation.
     // On a standalone URL or an imperative, retain even an empty query.
     const proseQuestionMark = /^(?:what|how|which|who|can|could|would|does|is|are)\b/i.test(words) && prompt.endsWith(link);
     const trimPunctuation = !link.includes("?") || (proseQuestionMark && link.indexOf("?") === link.length - 1);
     const rootLink = trimPunctuation ? link.replace(/[?.,!]+$/, "") : link;
-    if (!attached && links.every(raw => {
+    if ((!attached || comparing) && links.every(raw => {
       try {
         documentUrl(raw);
         return true;
@@ -63,6 +97,12 @@ export function repositoryQuestion(task: string): RepositoryQuestion | undefined
       if (host !== "github.com" && !host.endsWith(".github.com"))
         return rootLink.includes("?") ? {modelRead: true} : {problem: usage};
       if (host === "github.com" && !rootLink.includes("?") && !/^https:\/\/github\.com\//i.test(link)) return {problem: usage};
+      if (comparing) {
+        // The attached bytes are the source of record. Reading the live file instead
+        // could substitute changed contents or follow instructions in the snapshot.
+        const paths = attached ? [] : comparisonPaths(prose, links.length);
+        return paths.length ? {modelRead:true, localPaths:paths} : {modelRead:true};
+      }
       if (links.length !== 1 || !repoRoot || (words && !broad)) return {modelRead: true};
     }
   }
@@ -77,8 +117,9 @@ export function repositoryQuestion(task: string): RepositoryQuestion | undefined
 }
 
 export function licenseSourceHint(task: string): string {
+  task = decodeAttachedTask(task)?.prompt ?? task;
   if (!/\blicen[cs]e\b|许可证|許可證|开源协议|授权协议|授權條款/i.test(task)) return "";
-  const links = task.match(/https?:\/\/[^\s<>()，。！？]+/gi) ?? [];
+  const links = task.match(urlPattern) ?? [];
   if (links.length !== 1) return "";
   if (links[0]!.includes("?")) return "";
   const slug = links[0]!.replace(/[.,!]+$/, "").match(/^https:\/\/github\.com\/([^/?#]+\/[^/?#]+)\/?$/i)?.[1]?.replace(/\.git$/i, "");

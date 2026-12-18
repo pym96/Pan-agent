@@ -30,6 +30,8 @@ export type {
 	TerminalStatus,
 } from "./agent-kernel.ts";
 
+const comparisonHint = "\nCompare using only the named workspace files and public evidence. Use read with a relative path without @. For @path/ read path/SKILL.md, and for a skill @name use .agents/skills/name/SKILL.md. If unavailable, ask for an accessible workspace file. Never send local contents in URLs.";
+
 function archiveStateFor(status: TerminalStatus): ArchiveSettledState {
 	switch (status) {
 		case "completed": return "terminal";
@@ -48,6 +50,7 @@ export interface TaskRunResult {
 	readonly toolCalls: number;
 	readonly usage: Usage;
 	readonly archiveSealed: boolean;
+	readonly policyHash?: string;
 }
 
 /** Memory-lane binding: every admitted run is durably archived before effects. */
@@ -102,6 +105,7 @@ export class GeneralAgentSession {
 	private readonly baseSystemPrompt: string;
 	private readonly adapterIdentity: { readonly provider: string; readonly modelId: string; readonly thinkingLevel: string };
 	private activeWriter?: RunArchiveWriter;
+	private comparisonPaths?: readonly string[];
 	private archiveChain: Promise<void> = Promise.resolve();
 	private archiveError?: unknown;
 	private closed = false;
@@ -133,7 +137,7 @@ export class GeneralAgentSession {
       this.toolNames = nativeOptions.tools.map(tool => tool.name);
 			this.kernel = new NativeKernel({
 				adapter: nativeOptions.adapter,
-				tools: nativeOptions.tools.map(tool => this.authorization.wrap(tool, () => this.activeWriter?.runId)),
+				tools: nativeOptions.tools.map(tool => this.sessionTool(tool)),
 				limits,
 				initialMessages: nativeOptions.initialMessages,
 				checkpoint: nativeOptions.checkpoint,
@@ -162,6 +166,22 @@ export class GeneralAgentSession {
 			: (options as InjectedGeneralAgentSessionOptions).adapterIdentity;
 	}
 
+	private sessionTool(tool: PanAgentTool): PanAgentTool {
+		const authorized = this.authorization.wrap(tool, () => this.activeWriter?.runId);
+		if (tool.name !== "read") return authorized;
+		return {...authorized, validate: args => {
+			const checked = authorized.validate(args);
+			if (!checked.ok || !this.comparisonPaths) return checked;
+			// A public page cannot introduce a new file into the operator's comparison.
+			// Keep the existing tool schema (including fixed-source tools with no path).
+			const path = checked.value.path ?? args.path;
+			if (path !== undefined && (typeof path !== "string" || !this.comparisonPaths.includes(path.replace(/^\.\//, "")))) {
+				return {ok:false, error:"Read only the workspace files named by the user. Ask for a relative file path if needed."};
+			}
+			return checked;
+		}};
+	}
+
 	get isRunning(): boolean { return this.kernel.isRunning || this.repositoryController !== undefined; }
 	get kernelKind(): KernelSelector { return this.kernel.kind; }
 	get contextMessageCount(): number { return this.kernel.contextMessageCount; }
@@ -182,6 +202,7 @@ export class GeneralAgentSession {
     const boundary = question && !this.repository?.native ? undefined : this.executionBoundary;
     const controller = question && !question.modelRead ? new AbortController() : undefined;
     this.repositoryController = controller;
+    this.comparisonPaths = question?.localPaths;
     const archivedTask = !question || question.modelRead ? task : question.slug ? "/repo https://github.com/" + question.slug : "/repo [input omitted]";
     const kind = question && !question.modelRead ? {taskKind: "repository_overview" as const} : {};
 		this.admitting = true;
@@ -204,10 +225,13 @@ export class GeneralAgentSession {
 		);
 
 		let outcome;
+		let policyHash: string | undefined;
 		try {
 			if(!this.admissionCancelled)await boundary?.start(writer.runId);
-            if (boundary?.identity) {
-                await this.archiveAppend({type:"execution.boundary", ...boundary.identity});
+            const identity = boundary?.identity;
+            if (identity) {
+                if (typeof identity.policyHash === "string") policyHash = identity.policyHash;
+                await this.archiveAppend({type:"execution.boundary", ...identity});
             } else if (this.trustedLocalWorkspace) {
                 await this.archiveAppend({
                     type: "execution.boundary", executionMode: "trusted-local", backend: "host",
@@ -228,9 +252,9 @@ export class GeneralAgentSession {
                 : (request: import("./agent-kernel.ts").KernelRunRequest) => this.kernel.runTask(request))({
 				runId: writer.runId,
 				task,
-        toolNames: question?.modelRead ? ["web_fetch"] : this.toolNames.includes("web_fetch") && !nativePublic(boundary?.identity?.executionMode)
+        toolNames: question?.localPaths ? ["read", "web_fetch"] : question?.modelRead ? ["web_fetch"] : this.toolNames.includes("web_fetch") && !nativePublic(boundary?.identity?.executionMode)
           ? this.toolNames.filter(name => name !== "web_fetch") : undefined,
-				systemPrompt: `${this.executionBoundary?.taskInstructions??this.baseSystemPrompt}\n\nRUNBOOK (revision ${runbook.revision}):\n${runbook.content}${question?.modelRead ? licenseSourceHint(task) : ""}`,
+				systemPrompt: `${this.executionBoundary?.taskInstructions??this.baseSystemPrompt}\n\nRUNBOOK (revision ${runbook.revision}):\n${runbook.content}${question?.modelRead ? licenseSourceHint(task) : ""}${question?.localPaths ? comparisonHint : ""}`,
 				onObservation: (observation) => this.emit(observation),
 				...(this.onProgress ? {onProgress:this.onProgress} : {}),
 			});
@@ -247,11 +271,12 @@ export class GeneralAgentSession {
 
 		await this.emit({ type: "run.terminal", runId: writer.runId, status: outcome.status, reason: outcome.reason });
 		const sealed = await this.settleArchive(archiveStateFor(outcome.status), outcome.reason);
-		return { runId: writer.runId, ...outcome, archiveSealed: sealed !== undefined };
+		return { runId: writer.runId, ...outcome, archiveSealed: sealed !== undefined, ...(policyHash ? {policyHash} : {}) };
 		} finally {
 			await this.activeWriter?.close();
 			this.activeWriter = undefined;
 			this.repositoryController = undefined;
+			this.comparisonPaths = undefined;
 			this.admitting = false;
 			this.finishAdmission?.();
 			this.finishAdmission = undefined;
