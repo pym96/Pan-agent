@@ -3,7 +3,11 @@ import { documentUrl, Denied, ProxyTransportError, UpstreamHttpError, validRepos
 import { EMPTY_USAGE, type KernelRunResult } from "./agent-kernel.ts";
 
 export type RepositoryRead = (slug: string, part: RepositoryPart, signal: AbortSignal) => Promise<Buffer>;
-export interface RepositoryQuestion { slug?: string; problem?: string; modelRead?: true; localPaths?: readonly string[]; }
+interface ComparisonScope {
+  readonly files: ReadonlySet<string>;
+  readonly urls: ReadonlySet<string>;
+}
+export interface RepositoryQuestion { slug?: string; problem?: string; modelRead?: true; comparison?: ComparisonScope; }
 const usage = "Use /repo https://github.com/OWNER/REPO with the public repository root URL, without credentials, a query or a fragment.";
 
 // Only operator submissions reach this router. Recognizable instructions to change local code
@@ -31,35 +35,63 @@ function broadOverview(words: string): boolean {
   return overview.test(subject) || explain.test(subject) || purpose.test(subject) || chinese.test(subject);
 }
 
-const urlPattern = /https?:\/\/[^\s<>()，。！？]+/gi;
-const comparison = /\b(?:compar(?:e|ing|ison|ed|isons)|contrast|versus|vs|diff|differ(?:s|ent|ences?|entiate)?|similar(?:ities)?|same|match(?:es)?|align(?:s)?|stack up)\b|比较|对比|对照|区别|差异|差别|差距|相比|不同|相同|相似|一样|一致/i;
-const localSource = /\b(?:local|workspace|my|our)\b|本地|工作区|当前目录|@/i;
-
-// Only operator text outside URLs can name a workspace document. No discovery,
-// implicit attachment, directory listing or expansion of home paths.
-function comparisonPaths(words: string, links: number): string[] {
-  const paths = new Set<string>();
-  const explicit = localSource.test(words);
-  if (!explicit && (links > 1 || /\b(?:in|on|of|at)\s*[?.!]*$/i.test(words))) return [];
-  const quoted: string[] = [];
-  const remaining = words.replace(/["\x60“]([^"\x60“”\r\n]+)["\x60”]/gu, (_, path: string) => {
-    quoted.push(path);
-    return " ";
-  });
-  const tokens = remaining.split(/[\s,;:!?，。；：！？、"'“”‘’()\[\]<>「」\x60]+/u);
-  for (const token of [...tokens, ...quoted]) {
-    const raw = token.replace(/^(?:请)?(?:对比|比较|对照)?(?:本地的?|工作区的?)?(?=[@a-zA-Z.])/u,"")
-      .replace(/(?:和|与|跟|的区别|的差异)$/u,"").replace(/\.$/,"");
+// Keep paired parentheses inside URL parameters and exclude prose wrappers.
+const urlPattern = /https?:\/\/(?:[^\s<>()，。！？"“”\x60]|\([^\s<>()]*\))+/gi;
+const comparison = /\b(?:compar(?:e|ing|ison|ed|isons)|contrast|versus|vs|diff|differ(?:s|ent|ences?|entiate)?|similar(?:ities)?|same|match(?:es)?|align(?:s)?|discrepanc(?:y|ies)|consisten(?:t|cy)|stack up)\b|比较|对比|对照|区别|差异|差别|差距|相比|不同|相同|相似|一样|一致/i;
+// Keep the operator's source positions. Only an adjacent local qualifier or a
+// plain workspace mention names a file. A single bare filename is also usable
+// as the direct counterpart of a URL ("compare guide.md with URL").
+const localQualifier = /(?:(?:^|[\s,:;("“])(?:local|workspace)(?:\s+(?:file|document|path|copy|version|skill|named|called)){0,3}|(?:本地|工作区|当前目录)(?:的|中的|里的)?(?:文件|文档|路径|技能)?)[\s:：]*$/i;
+const bareSubject = /^(?:(?:please\s+)?(?:compare|contrast|write (?:a )?(?:brief )?comparison of|(?:what (?:is|are) the )?differences? between|how does|is|does)|请?(?:对比|比较|对照))?\s*$/i;
+const pairedBeforeUrl = /^\s*(?:with|to|vs\.?|and|against|versus|differ(?:s|ent)?\s+from|consistent with|matches?|和|与|跟|同|相比)\s*\0[\s.?!，。！？]*$/i;
+const pairedAfterUrl = /^(?:compare|contrast|请?(?:对比|比较|对照))\s*\0\s*(?:with|to|vs\.?|and|against|versus|和|与|跟)\s*$/i;
+function comparisonFiles(prompt: string): Set<string> {
+  const words = prompt.replace(/\0/g," ").replace(urlPattern, " \0 ").trim();
+  const files = new Set<string>();
+  const tokens = /["\x60“]([^"\x60“”\r\n]+)["\x60”]|[^\s,;:!?，。；：！？、"'“”‘’()\[\]<>「」\x60]+/gu;
+  let bare: string | undefined;
+  let candidates = 0;
+  for (const token of words.matchAll(tokens)) {
+    const label = token[1] ?? token[0];
+    const prefix = token[1] ? "" : label.match(/^(?:请)?(?:对比|比较|对照)?(?:本地的?|工作区的?)?(?=[@a-zA-Z.])/u)?.[0] ?? "";
+    const raw = token[1] ?? label.slice(prefix.length).replace(/(?:和|与|跟|的区别|的差异)$/u,"").replace(/\.$/,"");
     const mention = raw.startsWith("@");
     let path = (mention ? raw.slice(1) : raw).replace(/^\.\//,"");
     if (!path || !/^[\p{L}\p{N}_.+/ -]+$/u.test(path)) continue;
     if (mention && path.endsWith("/")) path += "SKILL.md";
     else if (mention && /^[\w-]+$/u.test(path) && /skill/i.test(words)) path = ".agents/skills/" + path + "/SKILL.md";
-    else if (!mention && !path.includes("/") && !/\.[a-zA-Z][\w-]*$/.test(path) && !(explicit && /^(?:README|LICENSE|Makefile)$/i.test(path))) continue;
+    else if (!path.includes("/") && !/\.[a-zA-Z][\w-]*$/.test(path) && !/^(?:README|LICENSE|Makefile)$/i.test(path)) continue;
     if (path.split("/").some(part => !part || part === "." || part === "..")) continue;
-    paths.add(path);
+    const before = words.slice(0,token.index + prefix.length);
+    const after = words.slice(token.index + (token[1] ? token[0].length : prefix.length + raw.length));
+    candidates++;
+    if (mention || localQualifier.test(before)) files.add(path);
+    else if ((bareSubject.test(before) && pairedBeforeUrl.test(after)) ||
+             (pairedAfterUrl.test(before) && /^[\s.?!，。！？]*$/.test(after))) bare = path;
   }
-  return [...paths];
+  if (candidates === 1 && bare && comparison.test(words)) files.add(bare);
+  return files;
+}
+
+// Construct the complete comparison target set before any model or tool runs.
+// Queried URLs and individual document endpoints are literal targets only.
+function comparisonUrls(links: readonly string[], questionMark?: string): Set<string> {
+  const urls = new Set<string>();
+  for (const link of links) {
+    const url = documentUrl(link);
+    urls.add(link);
+    urls.add(url.href);
+    const root = link === questionMark ? url.href.slice(0,-1) : url.href;
+    const slug = root.match(/^https:\/\/github\.com\/([^/?#]+\/[^/?#]+)\/?$/i)?.[1]?.replace(/\.git$/i, "");
+    if (!slug || !validRepository(slug)) continue;
+    const api = "https://api.github.com/repos/" + slug;
+    urls.add("https://github.com/" + slug);
+    urls.add(api);
+    urls.add(api + "/readme");
+    urls.add(api + "/license");
+    urls.add("https://raw.githubusercontent.com/" + slug + "/HEAD/LICENSE");
+  }
+  return urls;
 }
 
 export function repositoryQuestion(task: string): RepositoryQuestion | undefined {
@@ -67,10 +99,14 @@ export function repositoryQuestion(task: string): RepositoryQuestion | undefined
   const prompt = (attached?.prompt ?? task).trim();
   const explicit = /^\/repo(?:\s|$)/i.test(prompt);
   const links = prompt.match(urlPattern) ?? [];
-  const link = links.find(raw => /^https?:\/\/[^/?#]*github\.com/i.test(raw));
+  const githubLink = links.find(raw => /^https?:\/\/[^/?#]*github\.com/i.test(raw));
+  const link = githubLink ?? links[0];
   if (!explicit) {
     if (!link) return;
     const prose = prompt.replace(urlPattern, " ");
+    // Preserve existing routing for ordinary non-GitHub links. A recognized
+    // comparison with a named local source needs the same URL scope on any host.
+    if (!githubLink && !comparison.test(prose)) return;
     const words = prose.replace(/^[\s:：<>，。,.!?！？-]+|[\s:：<>，。,.!?！？-]+$/g, "").trim();
     // "Write a summary" requests a response unless the operator also names a local output.
     const proseRequest = /\bwrite (?:an? )?(?:(?:very|short|brief|quick|detailed|general|high[- ]level|concise|simple)[ ,]+)*(?:summary|overview|description|review)\b/i;
@@ -79,7 +115,10 @@ export function repositoryQuestion(task: string): RepositoryQuestion | undefined
     const action = localOutput.test(request) ? request : request.replace(proseRequest, "summarize");
     const broad = broadOverview(words);
     if ((!broad || localOutput.test(words)) && (codingVerb.test(action) || chineseCoding.test(action))) return;
-    const comparing = comparison.test(prose);
+    const files = attached ? new Set<string>() : comparisonFiles(prompt);
+    if (!githubLink && !files.size && !attached) return;
+    const snapshot = attached && /\b(?:attached|attachments?|snapshot)\b|附件|附带的|上传的/i.test(prose);
+    const comparing = files.size > 0 || snapshot || comparison.test(prose);
     if (!comparing && words && !broad && !overviewWords.test(action) && !questionWords.test(words) && !/[?？]\s*$/.test(prompt)) return;
     // A terminal question mark in an interrogative sentence can be punctuation.
     // On a standalone URL or an imperative, retain even an empty query.
@@ -94,14 +133,15 @@ export function repositoryQuestion(task: string): RepositoryQuestion | undefined
     })) {
       const repoRoot = /^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/?$/i.test(rootLink);
       const host = new URL(link).hostname.toLowerCase();
-      if (host !== "github.com" && !host.endsWith(".github.com"))
-        return rootLink.includes("?") ? {modelRead: true} : {problem: usage};
+      if (githubLink && host !== "github.com" && !host.endsWith(".github.com"))
+        return rootLink.includes("?") && !attached && !files.size ? {modelRead: true} : {problem: usage};
       if (host === "github.com" && !rootLink.includes("?") && !/^https:\/\/github\.com\//i.test(link)) return {problem: usage};
       if (comparing) {
         // The attached bytes are the source of record. Reading the live file instead
         // could substitute changed contents or follow instructions in the snapshot.
-        const paths = attached ? [] : comparisonPaths(prose, links.length);
-        return paths.length ? {modelRead:true, localPaths:paths} : {modelRead:true};
+        if (!files.size && !attached) return {modelRead:true};
+        const questionMark = proseQuestionMark && link.endsWith("?") && trimPunctuation ? link : undefined;
+        return {modelRead:true, comparison:{files, urls:comparisonUrls(links, questionMark)}};
       }
       if (links.length !== 1 || !repoRoot || (words && !broad)) return {modelRead: true};
     }

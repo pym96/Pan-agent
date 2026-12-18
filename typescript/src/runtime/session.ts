@@ -1,5 +1,5 @@
 import { nativePublic } from "../tools/web-fetch.ts";
-import { licenseSourceHint, repositoryQuestion, repositoryOverview, type RepositoryRead } from "./repository-overview.ts";
+import { licenseSourceHint, repositoryQuestion, repositoryOverview, type RepositoryRead, type RepositoryQuestion } from "./repository-overview.ts";
 import type { AdmissionFactory } from "../execution/admission.ts";
 import type { NativeCheckpoint, CheckpointSink } from "./checkpoint.ts";
 import type { AgentTool as PanAgentTool } from "../protocol/agent-tool.ts";
@@ -30,7 +30,7 @@ export type {
 	TerminalStatus,
 } from "./agent-kernel.ts";
 
-const comparisonHint = "\nCompare using only the named workspace files and public evidence. Use read with a relative path without @. For @path/ read path/SKILL.md, and for a skill @name use .agents/skills/name/SKILL.md. If unavailable, ask for an accessible workspace file. Never send local contents in URLs.";
+const comparisonHint = "\nCompare the supplied sources. For public evidence use only supplied URLs with exact queries or standard GitHub repository endpoints. Prefer attached snapshots when supplied. If read is available, use it with a relative path without @. For @path/ read path/SKILL.md, and for a skill @name use .agents/skills/name/SKILL.md. If unavailable, ask for an accessible workspace file. Never send local contents in URLs.";
 
 function archiveStateFor(status: TerminalStatus): ArchiveSettledState {
 	switch (status) {
@@ -105,7 +105,7 @@ export class GeneralAgentSession {
 	private readonly baseSystemPrompt: string;
 	private readonly adapterIdentity: { readonly provider: string; readonly modelId: string; readonly thinkingLevel: string };
 	private activeWriter?: RunArchiveWriter;
-	private comparisonPaths?: readonly string[];
+	private comparison?: RepositoryQuestion["comparison"];
 	private archiveChain: Promise<void> = Promise.resolve();
 	private archiveError?: unknown;
 	private closed = false;
@@ -168,14 +168,24 @@ export class GeneralAgentSession {
 
 	private sessionTool(tool: PanAgentTool): PanAgentTool {
 		const authorized = this.authorization.wrap(tool, () => this.activeWriter?.runId);
-		if (tool.name !== "read") return authorized;
+		if (tool.name !== "read" && tool.name !== "web_fetch") return authorized;
 		return {...authorized, validate: args => {
 			const checked = authorized.validate(args);
-			if (!checked.ok || !this.comparisonPaths) return checked;
+			if (!checked.ok || !this.comparison) return checked;
+			if (tool.name === "web_fetch") {
+				const {urls} = this.comparison;
+				// Check both the submitted spelling and the tool's canonical URL.
+				for (const url of [args.url, checked.value.url]) {
+					if (typeof url !== "string" || !urls.has(url)) {
+						return {ok:false, error:"Use only the user's public URLs with their exact queries or the standard GitHub repository endpoints."};
+					}
+				}
+				return checked;
+			}
 			// A public page cannot introduce a new file into the operator's comparison.
 			// Keep the existing tool schema (including fixed-source tools with no path).
 			const path = checked.value.path ?? args.path;
-			if (path !== undefined && (typeof path !== "string" || !this.comparisonPaths.includes(path.replace(/^\.\//, "")))) {
+			if (path !== undefined && (typeof path !== "string" || !this.comparison.files.has(path.replace(/^\.\//, "")))) {
 				return {ok:false, error:"Read only the workspace files named by the user. Ask for a relative file path if needed."};
 			}
 			return checked;
@@ -202,7 +212,7 @@ export class GeneralAgentSession {
     const boundary = question && !this.repository?.native ? undefined : this.executionBoundary;
     const controller = question && !question.modelRead ? new AbortController() : undefined;
     this.repositoryController = controller;
-    this.comparisonPaths = question?.localPaths;
+    this.comparison = question?.comparison;
     const archivedTask = !question || question.modelRead ? task : question.slug ? "/repo https://github.com/" + question.slug : "/repo [input omitted]";
     const kind = question && !question.modelRead ? {taskKind: "repository_overview" as const} : {};
 		this.admitting = true;
@@ -252,9 +262,9 @@ export class GeneralAgentSession {
                 : (request: import("./agent-kernel.ts").KernelRunRequest) => this.kernel.runTask(request))({
 				runId: writer.runId,
 				task,
-        toolNames: question?.localPaths ? ["read", "web_fetch"] : question?.modelRead ? ["web_fetch"] : this.toolNames.includes("web_fetch") && !nativePublic(boundary?.identity?.executionMode)
+        toolNames: question?.comparison?.files.size ? ["read", "web_fetch"] : question?.modelRead ? ["web_fetch"] : this.toolNames.includes("web_fetch") && !nativePublic(boundary?.identity?.executionMode)
           ? this.toolNames.filter(name => name !== "web_fetch") : undefined,
-				systemPrompt: `${this.executionBoundary?.taskInstructions??this.baseSystemPrompt}\n\nRUNBOOK (revision ${runbook.revision}):\n${runbook.content}${question?.modelRead ? licenseSourceHint(task) : ""}${question?.localPaths ? comparisonHint : ""}`,
+				systemPrompt: `${this.executionBoundary?.taskInstructions??this.baseSystemPrompt}\n\nRUNBOOK (revision ${runbook.revision}):\n${runbook.content}${question?.modelRead ? licenseSourceHint(task) : ""}${question?.comparison ? comparisonHint : ""}`,
 				onObservation: (observation) => this.emit(observation),
 				...(this.onProgress ? {onProgress:this.onProgress} : {}),
 			});
@@ -276,7 +286,7 @@ export class GeneralAgentSession {
 			await this.activeWriter?.close();
 			this.activeWriter = undefined;
 			this.repositoryController = undefined;
-			this.comparisonPaths = undefined;
+			this.comparison = undefined;
 			this.admitting = false;
 			this.finishAdmission?.();
 			this.finishAdmission = undefined;
