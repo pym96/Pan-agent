@@ -3,6 +3,7 @@ import {
 	addUsage,
 	ZERO_REPORTED_USAGE,
 	type JsonValue,
+	type ToolOutcome,
 	type ModelFailure,
 	type ResponseIdentity,
 	type Usage,
@@ -37,6 +38,7 @@ export type SessionObservation =
 			isError: boolean;
 			text: string;
 			details?: JsonValue;
+			outcome?: ToolOutcome;
 	  }
 	| { type: "run.terminal"; runId: string; status: TerminalStatus; reason: string };
 

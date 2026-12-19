@@ -1,3 +1,4 @@
+import { toolFailure } from "../protocol/tool-outcome.ts";
 import type { AgentTool, AgentToolExecutionResult } from "../protocol/agent-tool.ts";
 import type { JsonObject } from "../protocol/canonical-protocol.ts";
 import { AuthorizationFailure, authorizationError, invocationAuthority } from "../runtime/authorization.ts";
@@ -24,7 +25,7 @@ export async function createReportTool(selection: ReportSelection, workspace: st
     async execute({arguments: args, toolCallId, signal}): Promise<AgentToolExecutionResult> {
       if (isFallbackTask()) {
         const code = "mcp_disabled_in_host_fallback";
-        return {isError: true, content: [{type: "text", text: code}], details: {code, ...selection}};
+        return {isError: true, failure: toolFailure("permission_denied"), content: [{type: "text", text: code}], details: {code, ...selection}};
       }
       const authority = invocationAuthority();
       let authorization: JsonObject | undefined;
@@ -40,11 +41,14 @@ export async function createReportTool(selection: ReportSelection, workspace: st
         return {content: [{type: "text", text: JSON.stringify(response.result)}],
           details: {...selection, requestId: requestId!, authorization}};
       } catch (error) {
-        if (error instanceof AuthorizationFailure) return authorizationError(error);
+        if (error instanceof AuthorizationFailure) {
+          const denied = authorizationError(error);
+          return requestId === undefined ? denied : {...denied, failure: toolFailure("mcp_call_uncertain", "unknown")};
+        }
         const code = error instanceof ReportToolError ? "mcp_tool_error" : error instanceof ReportRpcError ? "mcp_rpc_error" :
           requestId === undefined ? "mcp_unavailable" : "mcp_call_uncertain";
         const reason = error instanceof Error ? error.message : "MCP report failed";
-        return {isError: true, content: [{type: "text", text: code + ": " + reason}],
+        return {isError: true, failure: toolFailure(code, requestId === undefined ? "none" : "unknown"), content: [{type: "text", text: code + ": " + reason}],
           details: {code, reason, ...selection, ...(requestId === undefined ? {} : {requestId}), ...(authorization ? {authorization} : {})}};
       }
     },

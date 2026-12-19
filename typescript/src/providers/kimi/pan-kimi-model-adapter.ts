@@ -5,6 +5,7 @@ import {
 	appendToolCall, completeToolCalls, encodeToolDefinitions, isRecord, observeIdentity,
 	readBodyBytes, readSseEvents, responseIdentityOf, type IdentityAccumulator, type WireRecord, type WireToolCallAccumulator,
 } from "../chat-completion-wire.ts";
+import { modelToolError } from "../../protocol/tool-outcome.ts";
 import { validateAgentToolDefinitions } from "../../protocol/agent-tool.ts";
 import {
 	CanonicalProtocolError,
@@ -128,7 +129,7 @@ function encodeMessages(systemPrompt: string, messages: readonly Message[], cont
 		encoded.push({
 			role: "tool",
 			tool_call_id: message.toolCallId,
-			content: encodeSingleText(message.content, "kimi_tool_result_text_blocks_unsupported"),
+			content: message.isError ? modelToolError(message) : encodeSingleText(message.content, "kimi_tool_result_text_blocks_unsupported"),
 		});
 	}
 	return encoded;

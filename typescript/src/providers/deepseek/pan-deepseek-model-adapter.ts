@@ -3,6 +3,7 @@ import {
 	readBodyBytes, readSseEvents, responseIdentityOf, type IdentityAccumulator, type WireRecord, type WireToolCallAccumulator,
 } from "../chat-completion-wire.ts";
 import { abortableBody } from "./abortable-body.ts";
+import { modelToolError } from "../../protocol/tool-outcome.ts";
 import { validateAgentToolDefinitions } from "../../protocol/agent-tool.ts";
 import {
 	CanonicalProtocolError,
@@ -187,7 +188,7 @@ function encodeMessages(
 		encoded.push({
 			role: "tool",
 			tool_call_id: message.toolCallId,
-			content: encodeSingleText(message.content, "deepseek_tool_result_text_blocks_unsupported"),
+			content: message.isError ? modelToolError(message) : encodeSingleText(message.content, "deepseek_tool_result_text_blocks_unsupported"),
 		});
 	}
 	return encoded;

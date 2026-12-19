@@ -1,4 +1,4 @@
-import { assertJsonObject, assertJsonValue, CanonicalProtocolError, type JsonObject, type JsonValue } from "./canonical-protocol.ts";
+import { assertJsonObject, assertJsonValue, CanonicalProtocolError, type JsonObject, type JsonValue, type ToolOutcome, type ToolOutputKind } from "./canonical-protocol.ts";
 
 export interface AgentToolDefinition {
 	readonly name: string;
@@ -8,7 +8,7 @@ export interface AgentToolDefinition {
 
 export type ToolValidation<TArguments extends JsonObject> =
 	| { readonly ok: true; readonly value: TArguments }
-	| { readonly ok: false; readonly error: string };
+	| { readonly ok: false; readonly error: string; readonly scopeDenied?: boolean };
 
 export interface AgentToolInvocation<TArguments extends JsonObject> {
 	readonly toolCallId: string;
@@ -22,6 +22,7 @@ export interface AgentToolExecutionResult<TDetails extends JsonValue | undefined
 		| { readonly type: "image"; readonly data: string; readonly mediaType: string }
 	)[];
 	readonly isError?: boolean;
+	readonly failure?: Extract<ToolOutcome, {kind: "failure"}>;
 	readonly details?: TDetails;
 }
 
@@ -30,6 +31,10 @@ export interface AgentTool<
 	TArguments extends JsonObject = JsonObject,
 	TDetails extends JsonValue | undefined = JsonValue | undefined,
 > extends AgentToolDefinition {
+	readonly outputKind?: ToolOutputKind;
+	validateOutput?(result: AgentToolExecutionResult<TDetails>, args: TArguments): boolean;
+	/** A read producer can recheck its own negative observation without reading contents. */
+	unchangedMissingRead?(invocation: AgentToolInvocation<TArguments>): boolean;
 	validate(argumentsValue: JsonObject): ToolValidation<TArguments>;
 	execute(invocation: AgentToolInvocation<TArguments>): Promise<AgentToolExecutionResult<TDetails>>;
 }

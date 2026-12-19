@@ -1,3 +1,4 @@
+import { toolFailure } from "../protocol/tool-outcome.ts";
 import { parsePanPermissions, matchingDenyRule, sessionTaskCommands, type SessionTask, type PanPermissions } from '../config/permissions.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
@@ -142,9 +143,9 @@ export class SessionAuthorization {
  }
  wrap(tool:AgentTool,runId:()=>string|undefined):AgentTool {
   return {...tool,execute:async invocation=>{
-   const run=runId();if(!run||this.closed)return {content:[{type:'text',text:'approval_invalidated'}],isError:true};
+   const run=runId();if(!run||this.closed)return {content:[{type:'text',text:'approval_invalidated'}],isError:true,failure:toolFailure('approval_invalidated')};
    const rule=matchingDenyRule(this.permissions,tool.name,invocation.arguments);
-   if(rule!==undefined)return {content:[{type:'text',text:'permission_denied'}],isError:true,details:{code:'permission_denied',authorization:{reason:'settings_deny',decision:'deny',rule,policyRevision:this.denyRevision,sessionId:this.sessionId,runId:run,callId:invocation.toolCallId,tool:tool.name,argumentsHash:digest(JSON.stringify(invocation.arguments))}}};
+   if(rule!==undefined)return {content:[{type:'text',text:'permission_denied'}],isError:true,failure:toolFailure('permission_denied'),details:{code:'permission_denied',authorization:{reason:'settings_deny',decision:'deny',rule,policyRevision:this.denyRevision,sessionId:this.sessionId,runId:run,callId:invocation.toolCallId,tool:tool.name,argumentsHash:digest(JSON.stringify(invocation.arguments))}}};
    const ctx={authority:this,runId:run,callId:invocation.toolCallId,tool:tool.name,argumentsHash:digest(JSON.stringify(invocation.arguments)),live:true,consumed:false};
    try{return await context.run(ctx,()=>tool.execute(invocation));}finally{ctx.live=false;}
   }};
@@ -249,5 +250,8 @@ export class SessionAuthorization {
 export function invocationAuthority():SessionAuthorization {return context.getStore()?.authority??new SessionAuthorization();}
 export function authorizationError(error:unknown):AgentToolExecutionResult {
  const code=error instanceof AuthorizationFailure?error.code:'unsupported_target';
- return {content:[{type:'text',text:code}],isError:true,details:{code,...((error as {audit?:JsonObject})?.audit?{authorization:(error as {audit:JsonObject}).audit}:{})}};
+ const cause = code === 'approval_denied' || code === 'approval_unavailable' || code === 'approval_invalidated'
+  || code === 'unsupported_target' ? code
+  : code.startsWith('native_sandbox_') || code.startsWith('fallback_') ? 'permission_denied' : 'tool_failed';
+ return {content:[{type:'text',text:code}],isError:true,failure:toolFailure(cause),details:{code,...((error as {audit?:JsonObject})?.audit?{authorization:(error as {audit:JsonObject}).audit}:{})}};
 }

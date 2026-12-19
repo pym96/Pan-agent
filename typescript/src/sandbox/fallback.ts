@@ -56,8 +56,8 @@ export class ManualFallback {
    if (!this.active) throw new AuthorizationFailure('fallback_expired');
    this.checkContext();
    if (args.command !== 'pwd') return blocked('fallback_command_unsupported');
-   const {stdout} = await pwd('/bin/pwd', [], {cwd, env: {LANG: 'C'}, signal, timeout: 3000});
-   return {content: [{type: 'text', text: stdout.trimEnd()}], details: {executable: '/bin/pwd', cwd}};
+   const {stdout, stderr} = await pwd('/bin/pwd', [], {cwd, env: {LANG: 'C'}, signal, timeout: 3000});
+   return {content: [{type: 'text', text: stdout.trimEnd()}], details: {executable: '/bin/pwd', cwd, command: args.command, stdout, stderr, spawned: true, status: 'completed', exitCode: 0, signal: null}};
   }, guardFile, undefined, 'host-fallback');
   this.tools = native.tools.map(tool => {
    const fallback = host.tools.find(item => item.name === tool.name)!;

@@ -7,3 +7,27 @@ This Module has no dependency on concrete implementations.
 - [`model-adapter-contract.ts`](model-adapter-contract.ts): canonical model exchange contract.
 
 [model-adapter-contract.ts](model-adapter-contract.ts) also declares the optional ModelProgressSink. It carries public text only, never canonical messages, ToolCalls or raw Provider events.
+
+## Tool results v1
+
+[ToolOutcome](tool-outcome.ts) travels on each new Native `tool_result`, its `tool.settled` observation and checkpoint. The call ID, name, content, error flag and private details keep their original fields. Input validation and policy checks still precede effects. Output validation occurs after execution and cannot undo changes.
+
+| Success data kind | Checked payload | Effect |
+| --- | --- | --- |
+| read | UTF-8 byte count agrees with the returned text, no mutations recorded | none |
+| write, edit | Bytes, write receipt and requested edit count where applicable | committed |
+| bash | Completed shell with exit 0, command and output streams | unknown |
+| web_fetch, page_reference | Document source, text and pagination, or a prior page notice | none |
+| content | Legacy typed content blocks, optional custom `validateOutput(result, args)` | unknown |
+
+`AgentTool.outputKind` binds the built-in schema to its tool name. A distinct tool derived from a renamed definition falls back to content validation. Return at least one block on success, including an empty text block for empty files. Successful text stays intact. Recovery is `continue`. An invalid result produces `invalid_output` with unknown effects. Old checkpoints without an outcome remain readable and keep the original data.
+
+Failures carry a stable code, category, safe explanation, effect and recovery action. [The code table](tool-outcome.ts) defines the permitted diagnostics. A legacy error or exception defaults to `tool_failed` with unknown effects. A failed file operation that already created directories or a file, or truncated the file, reports `partial`. Effects concern the requested mutation. A document read can still make network requests. Shell side effects remain unknown even at exit 0. Recovery is advisory. No action is replayed automatically.
+
+Kimi and DeepSeek get compact failure guidance for the matching call. A nonzero Bash exit can also include the existing public command result as quoted untrusted data. To retain both the leading diagnostic and final status on long failures, it includes the first and last 2,048 UTF-16 units. Authorization evidence, full diagnostics and effect receipts stay in the local trace. Content already intended for the model, including file text and command output, still requires care with sensitive data.
+
+### Repeated reads
+
+Only an authorized missing target, including a missing ancestor, can suppress a later Native workspace read. The task signal and resolved path identify the observation. Offsets and limits cannot affect absence. Each repeat validates arguments and comparison scope and rechecks file policy, approval revision, recorded path identities and missing state. If unchanged, `repeated_missing` settles the new call with its own ID and full budget charge without another approval or content read. This observation grants no access. Any failed recheck goes through normal dispatch and authorization.
+
+A new task or resume starts fresh. No suppression applies to manual host fallback, changed targets, rejected approvals, mutations, commands, or mutable DNS, HTTP and transport failures. Existing successful document page references remain task-local. As with the underlying file checks, metadata observations are point-in-time snapshots.

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import { toolFailure, type ToolErrorCode } from "../protocol/tool-outcome.ts";
 import type { AgentTool } from "../protocol/agent-tool.ts";
 import { Denied, documentUrl, ProxyTransportError, UpstreamHttpError, validRepository } from "../sandbox/native/network.ts";
-import { repositoryOverview, type RepositoryRead } from "../runtime/repository-overview.ts";
+import { publicReadError, repositoryOverview, type RepositoryRead } from "../runtime/repository-overview.ts";
 import { documentWindowSize, type DocumentWindow } from "../sandbox/native/document-text.ts";
 
 interface DocumentReader {
@@ -31,7 +32,7 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
   type Progress = {nextOffset?: number; prefix: boolean};
   const pages = new WeakMap<AbortSignal, Map<string, Progress>>();
   return {
-    name: "web_fetch", description,
+    name: "web_fetch", outputKind: "web_fetch", description,
     parameters: {
       type: "object",
       properties: {
@@ -49,9 +50,11 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
       } catch (error) { return {ok: false, error: error instanceof Denied ? error.message : "invalid document URL"}; }
     },
     async execute({arguments: args, signal: cancelled}) {
-      const errorResult = (text: string) => ({content: [{type: "text" as const, text}], isError: true});
+      const errorResult = (text: string, code: ToolErrorCode) =>
+        ({content: [{type: "text" as const, text}], isError: true, failure: toolFailure(code)});
+      let failureCode: ToolErrorCode | undefined;
       const mode = reader.mode();
-      if (!nativePublic(mode)) return errorResult(unavailable);
+      if (!nativePublic(mode)) return errorResult(unavailable, "permission_denied");
       const signal = AbortSignal.any([cancelled, AbortSignal.timeout(15000)]);
       const url = documentUrl(args.url);
       const offset = typeof args.offset === "number" ? args.offset : 0;
@@ -68,6 +71,7 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
         const notice = upstream + "; retrieved the repository's default-branch LICENSE instead.";
         try { return await document(raw, notice); }
         catch (error) {
+          failureCode = publicReadError(error);
           const why = error instanceof Denied || error instanceof ProxyTransportError || error instanceof UpstreamHttpError
             ? error.message : "public document request failed";
           throw new Denied(upstream + "; default-branch LICENSE read failed: " + why);
@@ -78,7 +82,10 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
         const root = url.origin === "https://github.com" && url.pathname.match(/^\/([^/]+\/[^/]+)\/?$/)?.[1]?.replace(/\.git$/i, "");
         if (root && validRepository(root)) {
           const answer = await repositoryOverview({slug: root}, mode, reader.repository, signal, reader.githubProxy);
-          if (answer.status !== "completed") throw new Denied(answer.finalText);
+          if (answer.status !== "completed") {
+            failureCode = answer.failureCode ?? "document_denied";
+            throw new Denied(answer.finalText);
+          }
           return {...boundedRepositoryText(answer.finalText, offset), source: url.href, transport: repositoryTransport()};
         }
         const api = url.origin === "https://api.github.com" && url.pathname.match(/^\/repos\/([^/]+\/[^/]+)(\/readme|\/license)?$/);
@@ -113,6 +120,13 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
           signal.addEventListener("abort", abort, {once: true});
         });
         const result = await Promise.race([read(), stopped]);
+        // Only a validated page can advance the task's pagination state.
+        try {
+          documentUrl(result.source);
+          if (typeof result.text !== "string" || typeof result.transport !== "string" ||
+              (result.nextOffset !== undefined && (!Number.isSafeInteger(result.nextOffset) || result.nextOffset <= offset)))
+            throw Error("invalid_page");
+        } catch { return errorResult("web_fetch: invalid document result", "invalid_output"); }
         const text = result.text.replace(/[\p{Cc}\p{Cf}]/gu, char => char === "\n" || char === "\t" ? char : " ");
         const prefix = "prefix" in result && result.prefix;
         const truncated = result.nextOffset !== undefined || prefix;
@@ -131,7 +145,8 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
         const message = cancelled.aborted ? "cancelled" : signal.aborted ? "timed out" :
           error instanceof Denied || error instanceof ProxyTransportError || error instanceof UpstreamHttpError ? error.message :
           error instanceof TypeError && (error as NodeJS.ErrnoException).code === "ERR_ENCODING_INVALID_ENCODED_DATA" ? "unsupported document encoding" : "public document request failed";
-        return errorResult("web_fetch: " + message);
+        return errorResult("web_fetch: " + message, cancelled.aborted ? "cancelled" : signal.aborted
+          ? "transport_timeout" : failureCode ?? publicReadError(error));
       } finally { if (abort) signal.removeEventListener("abort", abort); }
     },
   };

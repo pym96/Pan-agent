@@ -1,5 +1,5 @@
 import { decodeAttachedTask } from "../input/task-envelope.ts";
-import { documentUrl, Denied, ProxyTransportError, UpstreamHttpError, validRepository, type RepositoryPart } from "../sandbox/native/network.ts";
+import { documentUrl, Denied, DocumentDenied, ProxyTransportError, UpstreamHttpError, validRepository, type RepositoryPart } from "../sandbox/native/network.ts";
 import { EMPTY_USAGE, type KernelRunResult } from "./agent-kernel.ts";
 
 export type RepositoryRead = (slug: string, part: RepositoryPart, signal: AbortSignal) => Promise<Buffer>;
@@ -263,7 +263,20 @@ function failure(error: unknown, proxy: boolean): string {
     : "GitHub HTTPS request failed. Check DNS, TLS and GitHub availability, then try again.";
 }
 
-export interface RepositoryResult extends KernelRunResult { readonly requests: number; }
+export function publicReadError(error: unknown) {
+  if (error instanceof DocumentDenied || error instanceof SyntaxError) return "document_denied";
+  if (error instanceof Denied) return "destination_denied";
+  if (error instanceof UpstreamHttpError) {
+    if (error.rateLimited) return "rate_limited";
+    return error.status === 403 ? "http_forbidden" : "http_error";
+  }
+  return "transport_error";
+}
+
+export interface RepositoryResult extends KernelRunResult {
+  readonly requests: number;
+  readonly failureCode?: ReturnType<typeof publicReadError> | "transport_timeout";
+}
 export async function repositoryOverview(question: RepositoryQuestion, mode: unknown, read: RepositoryRead,
     cancelled: AbortSignal, proxy: boolean): Promise<RepositoryResult> {
   let requests = 0;
@@ -313,6 +326,7 @@ export async function repositoryOverview(question: RepositoryQuestion, mode: unk
     if (cancelled.aborted) return stop();
     if (!lines.length) lines.push("Metadata: " + source);
     lines.push(signal.aborted ? "Repository read timed out. Check the network and try again." : failure(error, proxy));
-    return result("incomplete", "repository_read_failed", lines.join("\n"));
+    return {...result("incomplete", "repository_read_failed", lines.join("\n")),
+      failureCode: signal.aborted ? "transport_timeout" : publicReadError(error)};
   }
 }

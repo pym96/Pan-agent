@@ -177,7 +177,7 @@ export class GeneralAgentSession {
 				// Check both the submitted spelling and the tool's canonical URL.
 				for (const url of [args.url, checked.value.url]) {
 					if (typeof url !== "string" || !urls.has(url)) {
-						return {ok:false, error:"Use only the user's public URLs with their exact queries or the standard GitHub repository endpoints."};
+						return {ok:false, scopeDenied:true, error:"Use only the user's public URLs with their exact queries or the standard GitHub repository endpoints."};
 					}
 				}
 				return checked;
@@ -186,7 +186,7 @@ export class GeneralAgentSession {
 			// Keep the existing tool schema (including fixed-source tools with no path).
 			const path = checked.value.path ?? args.path;
 			if (path !== undefined && (typeof path !== "string" || !this.comparison.files.has(path.replace(/^\.\//, "")))) {
-				return {ok:false, error:"Read only the workspace files named by the user. Ask for a relative file path if needed."};
+				return {ok:false, scopeDenied:true, error:"Read only the workspace files named by the user. Ask for a relative file path if needed."};
 			}
 			return checked;
 		}};

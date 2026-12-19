@@ -1,3 +1,6 @@
+import { validateToolOutcome, type ToolOutcome } from "./tool-outcome.ts";
+export type { ToolOutcome, ToolErrorCode, ToolOutputKind } from "./tool-outcome.ts";
+
 /** Provider-neutral JSON data admitted at the Pan semantic seam. */
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue };
@@ -22,6 +25,7 @@ export interface ToolCall {
 }
 
 export interface ToolResult {
+	readonly outcome?: ToolOutcome;
 	readonly toolCallId: string;
 	readonly toolName: string;
 	readonly content: readonly (TextContent | ImageContent)[];
@@ -255,6 +259,7 @@ export function validateToolResult(result: ToolResult): void {
 		else throw new CanonicalProtocolError("tool_result_content_invalid");
 	}
 	if (result.details !== undefined) assertJsonValue(result.details, "tool_result.details");
+	validateToolOutcome(result);
 }
 
 function validateAssistantMessage(message: AssistantMessage): void {

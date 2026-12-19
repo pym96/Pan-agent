@@ -9,6 +9,7 @@ const identity=(path:string):Identity=>{
  catch(error){if(missing(error))return {path,dev:0,ino:0,mode:0,nlink:0,missing:true};throw error;}
 };
 const equal=(a:Identity,b:Identity)=>a.dev===b.dev&&a.ino===b.ino&&a.mode===b.mode&&a.nlink===b.nlink&&a.missing===b.missing;
+export class MissingFile extends AuthorizationFailure {constructor(){super('file_not_found');}}
 export class AuthorizedFile {
  readonly path:string;readonly resourceIdentity:string;private identities:Identity[]=[];private fd?:number;
  readonly effects:{directories:string[];fileCreated:boolean;contentWritten:boolean}={directories:[],fileCreated:false,contentWritten:false};
@@ -31,6 +32,11 @@ export class AuthorizedFile {
   if(this.signal.aborted)throw new AuthorizationFailure('approval_invalidated');
   for(const previous of this.identities){let now:Identity;try{now=identity(previous.path);}catch{throw new AuthorizationFailure('approval_invalidated');}if(!equal(previous,now))throw new AuthorizationFailure('approval_invalidated');}
  }
+ /** Recheck the exact authorized negative lookup. Never opens a handle. */
+ stillMissing():boolean {
+  if(!this.identities.at(-1)?.missing)return false;
+  try{this.check();return true;}catch{return false;}
+ }
  private verifyHandle():void {
   const expected=this.identities.at(-1)!;
   this.validateAuthorization({created:this.created,opened:expected});
@@ -46,7 +52,7 @@ export class AuthorizedFile {
    this.identities[i]=identity(item.path);this.created.push(this.identities[i]!);this.check();
   }}
   const expected=this.identities.at(-1)!;
-  if(expected.missing&&!create)throw new AuthorizationFailure('unsupported_target');
+  if(expected.missing&&!create){this.check();throw new MissingFile();}
   const flags=(write?fs.constants.O_RDWR:fs.constants.O_RDONLY)|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK|(expected.missing?fs.constants.O_CREAT|fs.constants.O_EXCL:0);
   this.check();this.fd=fs.openSync(this.path,flags,0o600);
   if(expected.missing){

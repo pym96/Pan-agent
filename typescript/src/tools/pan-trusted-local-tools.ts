@@ -1,7 +1,8 @@
+import { toolFailure } from "../protocol/tool-outcome.ts";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync } from 'node:fs';
-import { AuthorizedFile, workspaceAnchor } from "./authorized-file.ts";
+import { AuthorizedFile, MissingFile, workspaceAnchor } from "./authorized-file.ts";
 import { invocationAuthority, authorizationError, AuthorizationFailure, digest } from "../runtime/authorization.ts";
 import { dirname, isAbsolute, resolve } from "node:path";
 import type { AgentTool, AgentToolExecutionResult, ToolValidation } from "../protocol/agent-tool.ts";
@@ -126,7 +127,7 @@ async function observeCancelledGroup(pid: number): Promise<"stopped" | "unconfir
 
 function readTool(workspace: string): AgentTool<ReadArguments> {
 	return {
-		name: "read",
+		name: "read", outputKind: "read",
 		description: "Read UTF-8 text from a relative or absolute path. Relative paths resolve from the selected workspace.",
 		parameters: schema({
 			path: { type: "string", description: "Relative or absolute file path." },
@@ -166,7 +167,7 @@ function readTool(workspace: string): AgentTool<ReadArguments> {
 
 function writeTool(workspace: string): AgentTool<WriteArguments> {
 	return {
-		name: "write",
+		name: "write", outputKind: "write",
 		description: "Write exact UTF-8 content to a relative or absolute path. Relative paths resolve from the selected workspace.",
 		parameters: schema({
 			path: { type: "string", description: "Relative or absolute file path." },
@@ -212,9 +213,11 @@ function validateEditOperations(value: JsonValue | undefined): value is readonly
 	});
 }
 
+class EditConflict extends Error {}
+
 function editTool(workspace: string): AgentTool<EditArguments> {
 	return {
-		name: "edit",
+		name: "edit", outputKind: "edit",
 		description: "Apply non-overlapping unique UTF-8 replacements matched against the original file.",
 		parameters: schema({
 			path: { type: "string", description: "Relative or absolute file path." },
@@ -242,16 +245,16 @@ function editTool(workspace: string): AgentTool<EditArguments> {
 				const original = authorizedFiles.getStore()!.read(true);
 				const matches = value.edits.map((operation) => {
 					const start = original.indexOf(operation.oldText);
-					if (start === -1) throw new Error("edit_target_not_found");
+					if (start === -1) throw new EditConflict("edit_target_not_found");
 					if (original.indexOf(operation.oldText, start + operation.oldText.length) !== -1) {
-						throw new Error("edit_target_not_unique");
+						throw new EditConflict("edit_target_not_unique");
 					}
 					return { ...operation, start, end: start + operation.oldText.length };
 				}).sort((left, right) => right.start - left.start);
 				for (let index = 1; index < matches.length; index += 1) {
 					const later = matches[index - 1];
 					const earlier = matches[index];
-					if (later && earlier && earlier.end > later.start) throw new Error("edit_targets_overlap");
+					if (later && earlier && earlier.end > later.start) throw new EditConflict("edit_targets_overlap");
 				}
 				let updated = original;
 				for (const match of matches) {
@@ -266,6 +269,7 @@ function editTool(workspace: string): AgentTool<EditArguments> {
 				});
 			} catch (error) {
 				if (error instanceof AuthorizationFailure) throw error;
+				if (error instanceof EditConflict) return { ...failure(error.message, {path: resolvedPath, status:"failed"}), failure: toolFailure("edit_conflict") };
 				return failure(`edit_failed:${errorText(error)}`, {
 					path: resolvedPath,
 					status: signal.aborted ? "cancelled" : "failed",
@@ -277,7 +281,7 @@ function editTool(workspace: string): AgentTool<EditArguments> {
 
 function bashTool(workspace: string, sourceEnvironment: Readonly<NodeJS.ProcessEnv>, supervised?: SupervisedShell): AgentTool<BashArguments> {
 	return {
-		name: "bash",
+		name: "bash", outputKind: "bash",
 		description: `${PAN_TRUSTED_LOCAL_LABEL}. Execute one Bash command and retain stdout, stderr, exit status, and cancellation settlement.`,
 		parameters: schema({
 			command: { type: "string", description: "Non-empty Bash command." },
@@ -409,6 +413,9 @@ export async function executeBash(
 	return {
 		content: [{ type: "text", text }],
 		isError: status !== "completed",
+		...(status === "completed" ? {} : {failure: toolFailure(
+			cancelled ? "cancelled" : timedOut ? "shell_timeout" :
+			typeof settlement.code === "number" && settlement.code !== 0 ? "shell_exit" : "shell_failed", "unknown")}),
 		details,
 	};
 }
@@ -423,9 +430,29 @@ export function createPanTrustedLocalTools(
  boundary?: 'host-fallback',
 ): PanTrustedLocalTools {
 	const resolvedWorkspace = workspaceAnchor(workspace);
-	const enforce = (tool: AgentTool): AgentTool => ({ ...tool, async execute(invocation) {
+	// A task owns its signal. Keep only read misses from this producer, never
+	// untrusted text, arbitrary details, approvals or checkpoint annotations.
+	const misses = new WeakMap<AbortSignal, Map<string, AuthorizedFile>>();
+	const enforce = (tool: AgentTool): AgentTool => ({ ...tool,
+		unchangedMissingRead({arguments: args, signal}) {
+			if (tool.name !== "read" || boundary) return false;
+			const path = toolPath(resolvedWorkspace, String(args.path));
+			const prior = misses.get(signal);
+			if (prior?.get(path)?.stillMissing()) return true;
+			prior?.delete(path);
+			return false;
+		},
+		async execute(invocation) {
 		let file: AuthorizedFile | undefined;
 		let audit: JsonObject | undefined;
+		const settled = (result: AgentToolExecutionResult): AgentToolExecutionResult => {
+			const effects = file?.effects;
+			const partial = effects && (effects.directories.length > 0 || effects.fileCreated || effects.contentWritten);
+			const code = result.failure?.code ?? (file ? "file_error" : "shell_failed");
+			const effect = partial ? "partial" : !file && audit ? "unknown" : "none";
+			return { ...result, ...(result.isError ? {failure: toolFailure(code, effect)} : {}),
+				details: { ...(result.details as JsonObject), ...(audit ? { authorization: audit } : {}), ...(effects ? { effects } : {}) } };
+		};
 		try {
 			const checked = tool.validate(invocation.arguments);
 			if (!checked.ok) return failure(checked.error);
@@ -441,10 +468,19 @@ export function createPanTrustedLocalTools(
 			if (invocation.signal.aborted) throw new AuthorizationFailure('approval_invalidated');
 			const run = () => tool.execute({ ...invocation, arguments: args });
 			const result = file ? await authorizedFiles.run(file, run) : await run();
-			return { ...result, details: { ...(result.details as JsonObject ?? {}), authorization: audit, ...(file ? { effects: file.effects } : {}) } };
+			return settled(result);
 		} catch (error) {
-			const result = authorizationError(error);
-			return { ...result, details: { ...(result.details as JsonObject), ...(audit ? { authorization: audit } : {}), ...(file ? { effects: file.effects } : {}) } };
+			if (error instanceof MissingFile && file && audit) {
+				if (tool.name === "read" && !boundary) {
+					const prior = misses.get(invocation.signal) ?? new Map<string, AuthorizedFile>();
+					prior.set(file.path, file);
+					misses.set(invocation.signal, prior);
+				}
+				return settled({...failure(error.code, {code:error.code}), failure: toolFailure("file_not_found")});
+			}
+			if (audit && tool.name === "bash" && !(error instanceof AuthorizationFailure))
+				return settled(failure("shell_failed"));
+			return settled(authorizationError(error));
 		} finally { file?.close(); }
 	} });
 	return {

@@ -1,0 +1,240 @@
+import {existsSync} from "node:fs";
+import assert from "node:assert/strict";
+import {test, type TestContext} from "node:test";
+import {mkdir, mkdtemp, readFile, realpath, rm, writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {dirname, join} from "node:path";
+import {
+  GeneralAgentSession, RunArchiveStore, PanKimiModelAdapter, PanDeepSeekModelAdapter,
+  type AgentTool, type JsonObject, type SessionObservation, type ToolResultMessage,
+} from "../src/index.ts";
+import {validateToolResult} from "../src/protocol/canonical-protocol.ts";
+import {createPanTrustedLocalTools} from "../src/tools/pan-trusted-local-tools.ts";
+import {createWebFetch} from "../src/tools/web-fetch.ts";
+import {Denied, destination, UpstreamHttpError} from "../src/sandbox/native/network.ts";
+import {AuthorizationFailure} from "../src/runtime/authorization.ts";
+
+const canary = "/private/SECRET-canary\nSTACK: Authorization: bearer fake";
+const mode = "native-macos-public";
+const url = "https://github.com/acme/docs";
+const file = (path: string): Call => ["read", {path}];
+const fetch = (source = url): Call => ["web_fetch", {url: source}];
+type Call = [string, JsonObject];
+type Wire = {role: string; tool_call_id: string; content: string};
+type Event = Extract<SessionObservation, {type: "tool.settled"}>;
+
+async function fixture(t: TestContext, provider: "kimi" | "deepseek", rounds: Call[][]) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pan-result-")));
+  const work = join(root, "work");
+  await mkdir(work);
+  const store = await RunArchiveStore.open(join(root, "runs"));
+  const requests: Wire[][] = [];
+  let serial = 0;
+  const transport = {async send({body}: {body: string}) {
+    const {messages, model} = JSON.parse(body);
+    const calls = rounds[requests.length]!;
+    requests.push(messages.filter((m: Wire) => m.role === "tool"));
+    const chunk = (delta: object, finish_reason: string | null = null) => "data: " + JSON.stringify({
+      id: "model-" + requests.length, model, object: "chat.completion.chunk", created: 1,
+      choices: [{index: 0, delta, finish_reason}],
+      usage: finish_reason ? {prompt_tokens:2, completion_tokens:3, total_tokens:5,
+        prompt_cache_hit_tokens:0, prompt_cache_miss_tokens:2} : null,
+    }) + "\n\n";
+    const text = chunk(provider === "kimi" ? {role:"assistant"} : {role:"assistant", reasoning_content:"hidden-fixture"}) +
+      (calls.length ? calls.map(([name, args], index) => chunk({tool_calls:[{index, id:"c"+ ++serial,
+        type:"function", function:{name, arguments: JSON.stringify(args)}}]})).join("") : chunk({content:"done"})) +
+      chunk({}, calls.length ? "tool_calls" : "stop") + "data: [DONE]\n\n";
+    return {status:200, body:(async function* () {yield Buffer.from(text);})()};
+  }};
+  const adapter = provider === "kimi" ? new PanKimiModelAdapter(undefined, {transport})
+    : new PanDeepSeekModelAdapter(undefined, {transport});
+  const events: Event[] = [];
+  let approvals = 0;
+  const start = (tools: readonly AgentTool[]) => {
+    const session = new GeneralAgentSession({kernel:"native", adapter, tools, systemPrompt:"Offline",
+      repository:{native:true, proxy:false, read:async()=>assert.fail()},
+      authorization:{permissions:{deny:["bash(denied)"]}, approval:async request => {
+        approvals++;
+        return {requestId:request.requestId, decision:request.target.endsWith("/.env") ? "deny" : "allow-once"};
+      }},
+      memory:{archiveStore:store, runbook:async()=>({content:"",revision:"sha256:"+"0".repeat(64)})},
+      executionBoundary:{identity:{executionMode:mode},async start(){},async stop(){},cancel(){}},
+      onObservation:o=>{if(o.type === "tool.settled") events.push(o);},
+    });
+    t.after(async()=>{ await session.close(); await rm(root,{recursive:true,force:true}); });
+    return session;
+  };
+  const wire = () => {
+    const last = requests.at(-1)!;
+    assert.deepEqual(last.map(m=>m.tool_call_id), events.map(e=>e.toolCallId));
+    for (const [index, event] of events.entries()) {
+      const outcome = event.outcome!;
+      assert.equal(outcome.version, 1);
+      assert.equal(outcome.kind, event.isError ? "failure" : "success");
+      const content = last[index]!.content;
+      if (outcome.kind === "failure") {
+        assert.ok(content.includes(outcome.code) && content.includes(outcome.recovery) && content.includes("effect="+outcome.effect), content);
+        assert.ok(content.length < 512, content);
+      } else assert.equal(content, event.text);
+      assert.ok(!content.includes(root));
+      assert.doesNotMatch(content, /SECRET-canary|hidden-fixture|comparisonEvidence|argumentsHash|policyRevision|authorization:[[:space:]]*bearer/i);
+    }
+    return last.map(m=>m.content);
+  };
+  return {store, work, events, start, wire, requests, approvals:()=>approvals,
+    causes:()=>events.map(e=>e.outcome?.kind==="failure" ? e.outcome.code : e.outcome?.data.kind)};
+}
+
+for (const provider of ["kimi", "deepseek"] as const) {
+  test(`REG1 SEC1 POLICY1 ${provider}: ten correlated outcomes, then corrected resources`, async t => {
+    const files = [".agents/skills/alfa/SKILL.md", ".agents/skills/bravo/SKILL.md"];
+    const f = await fixture(t, provider, [files.map(file), files.map(p=>file("./"+p)),
+      [file("alfa/SKILL.md"),file("bravo/SKILL.md")], [file("alfa.md"),file("bravo.md"),fetch(),fetch()], [],
+      [...files.map(file),fetch()], []]);
+    let fixed = false, reads = 0, remote = 0;
+    const web = createWebFetch({mode:()=>mode, githubProxy:false, document:async()=>assert.fail(),
+      repository:async (slug, part)=>{
+        remote++;
+        if (!fixed) await destination(new URL(url), undefined, async()=>["127.0.0.1"]);
+        return Buffer.from(part==="metadata" ? JSON.stringify({full_name:slug,private:false}) : "Public reference");
+      }});
+    const read = createPanTrustedLocalTools(f.work).tools.find(tool=>tool.name==="read")!;
+    const session = f.start([web,{...read, execute:i=>{reads++;return read.execute(i);}}]);
+    const task = "Compare @.agents/skills/alfa/ and @bravo with "+url;
+    const result = await session.runTask(task);
+    assert.equal(result.status, "completed", result.reason);
+    assert.deepEqual([result.modelCalls,result.toolCalls,reads,remote,f.approvals()], [5,10,2,2,2]);
+    assert.deepEqual(f.causes(), ["file_not_found","file_not_found","repeated_missing","repeated_missing",
+      "scope_denied","scope_denied","scope_denied","scope_denied","destination_denied","destination_denied"]);
+    const first = f.wire();
+    for (const [turn, count] of [0,2,4,6,10].entries())
+      assert.deepEqual(f.requests[turn]!.map(m=>m.content), first.slice(0,count));
+    const archived = (await f.store.readArchive(result.runId)).filter(r=>r.type==="tool.settled");
+    assert.deepEqual(archived.map(r=>r.outcome),f.events.map(e=>e.outcome));
+    assert.match(JSON.stringify(archived[0]!.details),/comparisonEvidence/);
+    for (const p of files) {
+      await mkdir(dirname(join(f.work,p)),{recursive:true});
+      await writeFile(join(f.work,p),"actual "+p);
+    }
+    fixed = true;
+    assert.equal((await session.runTask(task)).status,"completed");
+    assert.deepEqual([reads,remote],[4,4]);
+    const next = f.wire().slice(-3);
+    assert.deepEqual(next.slice(0,2),files.map(p=>"actual "+p));
+    assert.match(JSON.parse(next[2]!).untrustedDocument,/Public reference/);
+  });
+
+  test(`CAUSE1 SEC1 ${provider}: policy, private diagnostics, HTTP, transport, shell settlement`, async t => {
+    const f = await fixture(t, provider, [[file("."), ["read",{}], file(".env"), ["bash",{command:"denied"}],
+      ["bash",{command:"printf failing-test >&2; exit 7"}], ["bash",{command:"sleep 2",timeout:0.02}],
+      ["bash",{command:"printf success"}], fetch(),fetch(),fetch(),fetch(),fetch(),["legacy",{}],["thrown",{}]],[]]);
+    const failures = [new Denied(canary),new UpstreamHttpError(403,true),new UpstreamHttpError(403),
+      new Error("rate limited "+canary),new UpstreamHttpError(429)];
+    const web = createWebFetch({mode:()=>mode, githubProxy:false, document:async()=>assert.fail(),
+      repository:async()=>{throw failures.shift();}});
+    const legacy: AgentTool = {name:"legacy", description:"", parameters:{}, validate:value=>({ok:true,value}),
+      execute:async()=>({content:[{type:"text",text:canary}],isError:true,
+        details:{status:"completed",code:"file_not_found",effect:"none",authorization:canary}})};
+    const session = f.start([...createPanTrustedLocalTools(f.work).tools,web,legacy,
+      {...legacy,name:"thrown",async execute(){throw Error(canary);}}]);
+    const result = await session.runTask("Observe failures");
+    assert.equal(result.status,"completed",result.reason);
+    assert.deepEqual(f.causes(),["unsupported_target","invalid_input","approval_denied","permission_denied",
+      "shell_exit","shell_timeout","bash","destination_denied","rate_limited","http_forbidden","transport_error","rate_limited",
+      "tool_failed","tool_failed"]);
+    assert.deepEqual(f.events.map(e=>e.outcome?.effect),["none","none","none","none","unknown","unknown","unknown",
+      "none","none","none","none","none","unknown","unknown"]);
+    const content = f.wire();
+    assert.match(content[4]!, /failing-test/);
+    assert.match(content[4]!, /exit_code=7/);
+    assert.doesNotMatch(content[9]!, /quota|rate.limit/i);
+    assert.doesNotMatch(content[2]!, /missing|not_found|exists/i);
+    assert.match(JSON.stringify(f.events[2]!.details),/ENOENT/);
+    assert.match(JSON.stringify(f.events[4]!.details),/failing-test/);
+  });
+}
+
+test("POLICY1: equivalence, new tasks, writes, edits and out-of-band file creation", async t => {
+  const repeat = Array.from({length:5},(_,i): Call=>["read",{path:i%2 ? "./a" : "a",offset:i+1}]);
+  const f = await fixture(t,"kimi",[[...repeat,file("b"),["write",{path:"a",content:"é"}],file("a"),
+    ["edit",{path:"a",edits:[{oldText:"é",newText:"two"}]}],file("a"),file("external"),["appear",{}],file("external")],
+    [],[file("b")],[]]);
+  let attempts = 0;
+  const tools = createPanTrustedLocalTools(f.work).tools.map(tool=>tool.name === "read" ?
+    {...tool,execute:(i: Parameters<AgentTool["execute"]>[0])=>{attempts++;return tool.execute(i);}} : tool);
+  const session = f.start([...tools,{name:"appear",description:"fixture",parameters:{},
+    validate:value=>({ok:true,value}),async execute(){
+      await writeFile(join(f.work,"external"),"appeared");
+      return {content:[{type:"text",text:"fixture"}]};
+    }}]);
+  const r = await session.runTask("Execute in order");
+  assert.equal(r.status,"completed");
+  assert.equal(r.toolCalls,13);
+  assert.equal(attempts,6);
+  assert.deepEqual(f.causes(),["file_not_found", ...Array(4).fill("repeated_missing"),"file_not_found",
+    "write","read","edit","read","file_not_found","content","read"]);
+  const outcomes = f.events.map(e=>e.outcome!);
+  assert.deepEqual(outcomes.slice(6,10).map(o=>o.effect),["committed","none","committed","none"]);
+  assert.deepEqual(outcomes.slice(6,10).map(o=>o.kind==="success"&&o.data),[
+    {kind:"write",bytes:2},{kind:"read",bytes:2},{kind:"edit",edits:1,bytes:3},{kind:"read",bytes:3}]);
+  const content = f.wire();
+  assert.deepEqual([content[7],content[9],content[12]],["é","two","appeared"]);
+  assert.equal(await readFile(join(f.work,"a"),"utf8"),"two");
+  assert.equal((await session.runTask("New task")).status,"completed");
+  assert.equal(attempts,7);
+  assert.equal(f.causes().at(-1),"file_not_found");
+});
+
+test("CAUSE1: failed write after directory creation reports a partial effect",async t=>{
+  const f = await fixture(t,"kimi",[[["write",{path:"dir/file",content:"no"}]],[]]);
+  const tools = createPanTrustedLocalTools(f.work,{},undefined,()=>{
+    // Fail the next policy recheck after the actual mkdir.
+    if (existsSync(join(f.work,"dir"))) throw new AuthorizationFailure("approval_invalidated");
+  }).tools;
+  const session = f.start(tools);
+  assert.equal((await session.runTask("Write")).status,"completed");
+  assert.ok(existsSync(join(f.work,"dir")));
+  assert.ok(!existsSync(join(f.work,"dir/file")));
+  assert.equal(f.events[0]!.outcome?.effect,"partial");
+  assert.match(f.wire()[0]!,/verify_effects_before_retry/);
+});
+
+test("SHAPE1: malformed native and custom output cannot become success or leak details",async t=>{
+  const f = await fixture(t,"deepseek",[[file("a"),["write",{path:"a",content:"x"}],
+    ["edit",{path:"a",edits:[{oldText:"a",newText:"b"}]}],["bash",{command:"touch unexpected"}],fetch(),
+    ["custom",{}],["empty",{}],["flag",{}],["legacy",{}]],[]]);
+  const web = createWebFetch({mode:()=>mode, githubProxy:false, repository:async()=>assert.fail(),
+    document:async()=>assert.fail()});
+  const fake = {content:[{type:"text" as const,text:canary}],details:{status:"completed",bytes:-1,authorization:canary}};
+  const malformed = [...createPanTrustedLocalTools(f.work).tools,web].map(tool=>({...tool, execute:async()=>fake}));
+  const legacy:AgentTool={name:"legacy",description:"",parameters:{},validate:value=>({ok:true,value}),
+    execute:async()=>({content:[{type:"text",text:"old format"}],details:{code:"approval_denied"}})};
+  const session=f.start([...malformed,legacy,
+    {...legacy,name:"custom",validateOutput:()=>false},
+    {...legacy,name:"empty",execute:async()=>({content:[]})},
+    {...legacy,name:"flag",execute:async()=>({...fake,isError:null as unknown as boolean})}]);
+  assert.equal((await session.runTask("Malformed")).status,"completed");
+  assert.deepEqual(f.causes(),[...Array(8).fill("invalid_output"),"content"]);
+  assert.ok(f.events.every(e=>e.outcome?.effect==="unknown"));
+  assert.equal(f.wire().at(-1),"old format");
+  const result: ToolResultMessage={role:"tool_result",toolCallId:"old",toolName:"read",timestamp:1,isError:true,
+    content:[{type:"text",text:canary}]};
+  validateToolResult(result);
+  const outcome=f.events[0]!.outcome!;
+  assert.ok(outcome.kind==="failure");
+  validateToolResult({...result,outcome});
+  assert.throws(()=>validateToolResult({...result,outcome:{...outcome,explanation:canary} as unknown as typeof outcome}));
+  assert.throws(()=>validateToolResult({...result,isError:false,outcome}));
+});
+
+test("SHAPE1: a malformed document cannot seed a successful page reference",async t=>{
+  const page=fetch("https://docs.example.org/guide");
+  const f=await fixture(t,"kimi",[[page,page,page],[]]);
+  let count=0;
+  const web=createWebFetch({mode:()=>mode,githubProxy:false,repository:async()=>assert.fail(),
+    document:async u=>++count === 1 ? {text:canary,finalUrl:canary} : {text:"real page",finalUrl:u.href}});
+  assert.equal((await f.start([web]).runTask("Read")).status,"completed");
+  assert.deepEqual(f.causes(),["invalid_output","web_fetch","page_reference"]);
+  assert.equal(count,2);
+  assert.match(f.wire()[1]!,/real page/);
+});

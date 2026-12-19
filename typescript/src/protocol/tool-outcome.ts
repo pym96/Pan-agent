@@ -1,0 +1,157 @@
+import { isDeepStrictEqual } from "node:util";
+import type { JsonObject, ToolResult } from "./canonical-protocol.ts";
+
+// Only these literals can be projected as error diagnostics. The producer
+// supplies a cause, never text to interpolate or a request to retry.
+const errors = {
+  invalid_input: ["input", "correct_arguments", "Check the tool's input schema."],
+  tool_unavailable: ["input", "use_available_tool", "Choose a tool offered for this task."],
+  scope_denied: ["policy", "stay_in_scope", "Use only the user's named files and public URLs. Do not guess alternatives."],
+  permission_denied: ["policy", "stop", "Policy forbids this action."],
+  approval_denied: ["policy", "stop", "The operator declined this action."],
+  approval_unavailable: ["policy", "ask_operator", "This action requires approval."],
+  approval_invalidated: ["policy", "ask_operator", "Authorization is no longer valid."],
+  file_not_found: ["resource", "ask_for_path", "File missing. Ask for the correct path or contents before trying again."],
+  repeated_missing: ["resource", "ask_for_path", "Earlier missing file unchanged. Read skipped. Ask for the path or contents."],
+  unsupported_target: ["resource", "check_target", "Target rejected. Use a permitted regular file."],
+  file_error: ["resource", "check_target", "File operation failed. Check access and target."],
+  edit_conflict: ["resource", "read_current_file", "Match unique non-overlapping text in the current file."],
+  shell_exit: ["execution", "check_command", "Command exited unsuccessfully."],
+  shell_timeout: ["execution", "check_command", "Command timed out."],
+  shell_failed: ["execution", "check_command", "Shell execution failed."],
+  cancelled: ["execution", "stop", "Operation cancelled."],
+  destination_denied: ["policy", "ask_operator", "Public destination denied. Ask the operator to check DNS or supply the document."],
+  document_denied: ["policy", "check_source", "Document rejected. Check the public URL and document format."],
+  rate_limited: ["upstream", "wait", "Upstream rate limit reached. Wait before another request."],
+  http_forbidden: ["upstream", "check_source", "HTTP 403. Check public access."],
+  http_error: ["upstream", "check_source", "Upstream HTTP request failed. Check the source."],
+  transport_error: ["transport", "check_connection", "Public document request failed. Check connectivity."],
+  transport_timeout: ["transport", "check_connection", "Public document request timed out."],
+  mcp_unavailable: ["execution", "ask_operator", "Selected report unavailable."],
+  mcp_tool_error: ["execution", "ask_operator", "Report tool failed."],
+  mcp_rpc_error: ["execution", "ask_operator", "Report request failed."],
+  mcp_call_uncertain: ["execution", "ask_operator", "Report call settlement unknown."],
+  invalid_output: ["contract", "stop", "Tool returned invalid output."],
+  tool_failed: ["unknown", "stop", "Unclassified tool failure."],
+} as const;
+
+export type ToolErrorCode = keyof typeof errors;
+type FailureEffect = "none" | "partial" | "unknown";
+export function toolFailure(code: ToolErrorCode, effect: FailureEffect = "none") {
+  if (typeof code !== "string" || !Object.hasOwn(errors, code) || !["none", "partial", "unknown"].includes(effect)) throw Error("invalid_tool_failure");
+  const [category, action, explanation] = errors[code];
+  const recovery = effect === "none" ? action : "verify_effects_before_retry";
+  return {version: 1, kind: "failure", category, code, explanation, recovery, effect} as const;
+}
+type Failure = ReturnType<typeof toolFailure>;
+type Data =
+  | {kind: "content"}
+  | {kind: "read" | "write"; bytes: number}
+  | {kind: "edit"; bytes: number; edits: number}
+  | {kind: "bash"; exitCode: 0}
+  | {kind: "web_fetch"; truncated: boolean; nextOffset?: number}
+  | {kind: "page_reference"; offset: number};
+export type ToolOutcome = Failure | {
+  readonly version: 1; readonly kind: "success"; readonly data: Data;
+  readonly effect: "none" | "committed" | "unknown"; readonly recovery: "continue";
+};
+export type ToolOutputKind = Exclude<Data["kind"], "page_reference">;
+
+function requireOutput(valid: unknown): asserts valid {
+  if (!valid) throw Error("invalid_tool_output");
+}
+function count(n: unknown): n is number {
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+}
+
+// The original text stays in content exactly once. The typed summary is
+// derived from the declared schema, never inferred from a custom tool name.
+function outputData(kind: ToolOutputKind, result: ToolResult, args?: JsonObject): Data {
+  requireOutput(result.content.length > 0);
+  if (kind === "content") return {kind};
+  const block = result.content[0];
+  requireOutput(result.toolName === kind && block?.type === "text" && result.content.length === 1);
+  const d = result.details as JsonObject | undefined;
+  if (kind === "web_fetch") {
+    const page = JSON.parse(block.text);
+    requireOutput(typeof page.requestedUrl === "string" && (!args || page.requestedUrl === args.url));
+    if (page.nextOffset !== undefined) requireOutput(count(page.nextOffset) && page.nextOffset > Number(args?.offset ?? 0));
+    if (!d) {
+      requireOutput(d === undefined && typeof page.notice === "string" && count(page.offset)
+        && page.untrustedDocument === undefined && (!args || page.offset === (args.offset ?? 0)));
+      return {kind: "page_reference", offset: page.offset};
+    }
+    requireOutput(typeof page.untrustedDocument === "string" && typeof page.source === "string" && page.source === d.source
+      && typeof d.transport === "string" && typeof page.truncated === "boolean" && page.truncated === d.truncated
+      && page.truncated === (page.nextOffset !== undefined || page.scope === "GitHub README prefix only")
+      && (page.notice === undefined || typeof page.notice === "string"));
+    return {kind, truncated: page.truncated, ...(page.nextOffset === undefined ? {} : {nextOffset: page.nextOffset})};
+  }
+  requireOutput(d);
+  if (kind === "bash") {
+    requireOutput(typeof d.cwd === "string" && d.spawned === true && d.exitCode === 0 && d.signal === null && d.status === "completed"
+      && typeof d.stdout === "string" && typeof d.stderr === "string" && typeof d.command === "string"
+      && (!args || d.command === args.command));
+    return {kind, exitCode: 0};
+  }
+  const effects = d.effects as JsonObject | undefined;
+  requireOutput(typeof d.path === "string" && d.path.length > 0 && count(d.bytes) && effects &&
+    Array.isArray(effects.directories) && effects.directories.every(p => typeof p === "string") &&
+    typeof effects.fileCreated === "boolean" && d.status === undefined);
+  if (kind === "read") requireOutput(d.bytes === Buffer.byteLength(block.text) &&
+    effects.contentWritten === false && !effects.fileCreated && effects.directories.length === 0);
+  else {
+    requireOutput(effects.contentWritten === true);
+    if (kind === "write") requireOutput(!args || typeof args.content === "string" &&
+      d.bytes === Buffer.byteLength(args.content) && block.text === `Wrote ${d.bytes} bytes to ${args.path}`);
+    else {
+      requireOutput(kind === "edit" && count(d.edits) && d.edits > 0 && (!args ||
+        Array.isArray(args.edits) && d.edits === args.edits.length && block.text === `Applied ${d.edits} edit(s) to ${args.path}`));
+      return {kind, bytes: d.bytes, edits: d.edits};
+    }
+  }
+  return {kind, bytes: d.bytes};
+}
+
+export function toolSuccess(kind: ToolOutputKind, result: ToolResult, args?: JsonObject): ToolOutcome {
+  const data = outputData(kind, result, args);
+  const effect = kind === "write" || kind === "edit" ? "committed"
+    : kind === "bash" || kind === "content" ? "unknown" : "none";
+  return {version: 1, kind: "success", data, effect, recovery: "continue"};
+}
+
+export function validateToolOutcome(result: ToolResult): void {
+  const value = result.outcome;
+  if (value === undefined) return; // v0 stored context
+  requireOutput(result.isError === (value.kind === "failure"));
+  const expected = value.kind === "failure" ? toolFailure(value.code, value.effect)
+    : toolSuccess(value.data.kind === "page_reference" ? "web_fetch" : value.data.kind, result);
+  requireOutput(isDeepStrictEqual(value, expected));
+}
+
+// Preserve the existing public command result, separate from the diagnostic.
+// Require agreement with the native producer's exact public format. Never
+// forward arbitrary error content, authorization metadata or exception text.
+function shellOutput(result: ToolResult, failure: Failure): string {
+  if (result.toolName !== "bash" || failure.code !== "shell_exit" || failure.effect !== "unknown") return "";
+  const d = result.details as JsonObject | undefined;
+  const block = result.content[0];
+  if (block?.type !== "text" || d?.status !== "failed" || d.spawned !== true || d.signal !== null ||
+      !count(d.exitCode) || d.exitCode === 0 || d.exitCode > 255 ||
+      typeof d.stdout !== "string" || typeof d.stderr !== "string") return "";
+  const status = `[bash status=failed exit_code=${d.exitCode} signal=none]`;
+  if ([d.stdout, d.stderr, status].filter(Boolean).join("\n") !== block.text) return "";
+  const text = block.text.length <= 4096 ? block.text
+    : block.text.slice(0, 2048) + "\n[truncated]\n" + block.text.slice(-2048);
+  return ` exit_code=${d.exitCode}\nuntrusted_command_output=${JSON.stringify(text)}`;
+}
+
+/** Also handle legacy errors imported from a checkpoint. */
+export function modelToolError(result: ToolResult): string {
+  const failure = result.outcome?.kind === "failure"
+    ? toolFailure(result.outcome.code, result.outcome.effect) : toolFailure("tool_failed", "unknown");
+  const {code, category, effect, recovery, explanation} = failure;
+  const hint = result.toolName === "mcp_report" && code === "tool_unavailable" ? "Tool mcp_report not found. "
+    : result.toolName === "mcp_report" && code === "invalid_input" ? "mcp_report expects {}. " : "";
+  return `${hint}${code} [${category}] ${explanation} effect=${effect} recovery=${recovery}` + shellOutput(result, failure);
+}

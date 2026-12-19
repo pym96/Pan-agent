@@ -1,3 +1,4 @@
+import { toolFailure, toolSuccess, type ToolErrorCode } from "../protocol/tool-outcome.ts";
 import { BudgetLedger, type AdmissionFactory } from "../execution/admission.ts";
 import type { NativeCheckpoint, CheckpointSink } from "./checkpoint.ts";
 import { randomUUID } from "node:crypto";
@@ -119,7 +120,7 @@ export class NativeKernel implements AgentKernel {
             const last = checkpoint.messages.at(-1);
             const calls = last?.role === "assistant" ? toolCalls(last) : [];
             if (calls.length !== 1 || !checkpoint.resolution || !["completed", "not_started"].includes(checkpoint.resolution.kind)) throw new Error("checkpoint_pending_invalid");
-            const result = checkpoint.resolution.kind === "completed" ? checkpoint.resolution.result : this.errorResult(calls[0]!, "validation only");
+            const result = checkpoint.resolution.kind === "completed" ? checkpoint.resolution.result : this.errorResult(calls[0]!, "invalid_input");
             validateToolResult(result);
             validateCanonicalContext([...checkpoint.messages, result]);
         } else {
@@ -169,7 +170,7 @@ export class NativeKernel implements AgentKernel {
             const result = reused ?? await this.executeTool(call, controller.signal, tools);
             await this.checkpoint?.settled?.(result);
             this.messages.push(result);
-            if (!reused) await request.onObservation({type:"tool.settled",runId:request.runId,toolCallId:call.id,toolName:call.name,isError:result.isError,text:resultText(result.content),...(result.details === undefined ? {} : {details:result.details})});
+            if (!reused) await request.onObservation({type:"tool.settled",runId:request.runId,toolCallId:call.id,toolName:call.name,isError:result.isError,outcome:result.outcome,text:resultText(result.content),...(result.details === undefined ? {} : {details:result.details})});
         };
 		try {
 			if (this.seededContextError) return terminal("model_error", this.seededContextError);
@@ -306,36 +307,56 @@ export class NativeKernel implements AgentKernel {
 
 	private async executeTool(call: ToolCall, signal: AbortSignal, tools: readonly AgentTool[]): Promise<ToolResultMessage> {
 		const tool = tools.find((candidate) => candidate.name === call.name);
-		if (!tool) return this.errorResult(call, `Tool ${call.name} not found`);
+		if (!tool) return this.errorResult(call, "tool_unavailable", `Tool ${call.name} not found`);
+		let phase: "invalid_input" | "tool_failed" | "invalid_output" = "invalid_input";
 		try {
 			const validation = tool.validate(call.arguments);
-			if (!validation.ok) return this.errorResult(call, validation.error);
+			if (!validation.ok) return this.errorResult(call, validation.scopeDenied ? "scope_denied" : "invalid_input", validation.error);
 			assertJsonObject(validation.value, `validated_arguments:${call.name}`);
-			if (signal.aborted) throw new Error("Operation aborted before Tool effect");
-			const executed = await tool.execute({ toolCallId: call.id, arguments: validation.value, signal });
+			if (signal.aborted) return this.errorResult(call, "cancelled");
+			const invocation = { toolCallId: call.id, arguments: validation.value, signal };
+			if (tool.name === "read" && tool.unchangedMissingRead?.(invocation)) return this.errorResult(call, "repeated_missing");
+			phase = "tool_failed";
+			const executed = await tool.execute(invocation);
+			phase = "invalid_output";
 			const result: ToolResultMessage = {
 				role: "tool_result",
 				toolCallId: call.id,
 				toolName: call.name,
 				content: executed.content,
 				...(executed.details === undefined ? {} : { details: executed.details }),
-				isError: executed.isError ?? false,
+				isError: executed.isError === undefined ? false : executed.isError,
 				timestamp: Date.now(),
 			};
 			validateToolResult(result);
-			return result;
-		} catch (error) {
-			return this.errorResult(call, errorText(error));
+			if (result.isError) {
+				const outcome = executed.failure === undefined ? toolFailure("tool_failed", "unknown") : executed.failure;
+				if (outcome.code === "shell_exit" && (tool.outputKind !== "bash" || tool.name !== "bash"))
+					return this.errorResult(call, "invalid_output");
+				const failed = { ...result, outcome };
+				validateToolResult(failed);
+				return failed;
+			}
+			if (executed.failure !== undefined || (tool.validateOutput && tool.validateOutput(executed, validation.value) !== true))
+				return this.errorResult(call, "invalid_output");
+			// Integrations can derive a different tool by spreading a built-in
+			// definition and replacing its name, validator and implementation.
+			const schema = tool.outputKind === tool.name ? tool.outputKind : "content";
+			return { ...result, outcome: toolSuccess(schema, result, validation.value) };
+		} catch {
+			return this.errorResult(call, phase);
 		}
 	}
 
-	private errorResult(call: ToolCall, message: string): ToolResultMessage {
+	private errorResult(call: ToolCall, code: ToolErrorCode, diagnostic?: string): ToolResultMessage {
+		const outcome = toolFailure(code, code === "invalid_output" || code === "tool_failed" ? "unknown" : "none");
 		return {
 			role: "tool_result",
 			toolCallId: call.id,
 			toolName: call.name,
-			content: [{ type: "text", text: message }],
+			content: [{ type: "text", text: typeof diagnostic === "string" ? diagnostic : outcome.explanation }],
 			isError: true,
+			outcome,
 			timestamp: Date.now(),
 		};
 	}

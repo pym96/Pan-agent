@@ -30,6 +30,7 @@ export async function checkGateway(executable: string, prefix: string[], cwd: st
 }
 
 export class Denied extends Error {}
+export class DocumentDenied extends Denied {}
 export class UpstreamHttpError extends Error {
   readonly status: number;
   readonly rateLimited: boolean;
@@ -194,9 +195,9 @@ async function getOne(url: URL, tcp: Socket, signal: AbortSignal, options: Respo
         const type = (response.headers["content-type"] ?? "").split(";")[0]!.toLowerCase().trim();
         if (!(/^text\//.test(type) || /^(?:application\/(?:json|xml|xhtml\+xml)|application\/[a-z0-9.+-]+\+(?:json|xml))$/.test(type))
             || (response.headers["content-encoding"] ?? "identity").toLowerCase() !== "identity")
-          throw new Denied("unsupported document type or encoding");
+          throw new DocumentDenied("unsupported document type or encoding");
         if (options.documentOffset !== undefined) {
-          if (status === 206 || response.headers["content-range"]) throw new Denied("upstream returned a partial document");
+          if (status === 206 || response.headers["content-range"]) throw new DocumentDenied("upstream returned a partial document");
           return {window: await readDocumentWindow(response, type, options.documentOffset)};
         }
       }
@@ -206,7 +207,7 @@ async function getOne(url: URL, tcp: Socket, signal: AbortSignal, options: Respo
         const data = Buffer.from(chunk);
         const maxBytes = options.maxBytes ?? limit;
         if (data.length > maxBytes - bytes) {
-          if (!options.prefixOnly) throw (options.documentOnly ? new Denied("response exceeds size limit") : Error("response exceeds size limit"));
+          if (!options.prefixOnly) throw (options.documentOnly ? new DocumentDenied("response exceeds size limit") : Error("response exceeds size limit"));
           chunks.push(data.subarray(0, maxBytes - bytes));
           break;
         }
@@ -332,7 +333,7 @@ async function documentSocket(url: URL, signal: AbortSignal, resolve: ResolveAdd
 export async function fetchPublicDocument(url: URL, signal: AbortSignal, resolve: ResolveAddresses = systemResolve,
     options: DocumentProxy = {}): Promise<DocumentWindow & {finalUrl: string; transport: string}> {
   const offset = options.offset ?? 0;
-  if (!Number.isSafeInteger(offset) || offset < 0) throw new Denied("invalid document offset");
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new DocumentDenied("invalid document offset");
   let target = url;
   for (let hop = 0; hop <= 5; hop++) {
     target = documentUrl(target.href);
