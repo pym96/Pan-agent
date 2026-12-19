@@ -34,6 +34,7 @@ export class DailyWorkspace {
  toolCursor=0;
  private readonly activities=new Map<Entry,ToolActivity>();
  private activityEntry?:Entry;
+ private task='';
  private activityView?:ToolActivity;
  private copyReceipt?:{lines:string[];offset:number};
  private lastCopyFile?:string;
@@ -245,16 +246,22 @@ export class DailyWorkspace {
     try{this.options.presentation!.replay(records,id);}finally{this.replaying=false;}
     const activity=ToolActivity.replay(records,id);
     const final=records.filter(e=>(e.type==='model.turn_settled'||e.type==='repository.overview')&&typeof e.text==='string').at(-1);
-    view.lines=['REPLAY · view only',activity.summary,...activity.lines];
-    view.copyLines=()=>['REPLAY · view only',activity.summary,...activity.copyLines,...(final?['Final response']:[])];
-    if(final){view.lines.push('Final response');view.assistantText=String(final.text);}
+    const task=records.find(e=>e.type==='run.started')?.task;
+    const status=records.find(e=>e.type==='run.terminal')?.status;
+    const evidence=typeof task==='string'?activity.comparison(task,status):undefined;
+    const header=['REPLAY · view only',activity.settledSummary,...(evidence?[evidence]:[])];
+    const partial=status==='model_error'||status==='incomplete'||status==='cancelled';
+    const response=partial?'Partial response · '+status+' · :details':'Final response';
+    view.lines=[...header,...activity.lines];
+    view.copyLines=()=>[...header,...activity.copyLines,...(final?[response]:[])];
+    if(final){view.lines.push(response);view.assistantText=String(final.text);}
    }
    else view.lines.push('Unknown command · no execution');
   }catch{view.lines.push('Archive unavailable · no execution');}
   if(this.overlay===view)this.draw();
  }
  private observe(event:SessionObservation):void {
-  if(event.type==='run.started'){this.runId=event.runId;const decoded=decodeAttachedTask(event.task);this.history.push(decoded?.prompt??event.task);if(this.historyIndex!==undefined)this.restoreHistory();this.entries.push({role:'You',text:decoded?.prompt??event.task,status:decoded?`${decoded.attachments.length} attached snapshot(s)`:''});this.active={role:'Pan',text:'',status:event.taskKind==='repository_overview'?'Reading public repository':'Waiting for model'};this.entries.push(this.active);}
+  if(event.type==='run.started'){this.runId=event.runId;this.task=event.task;this.activityEntry=undefined;const decoded=decodeAttachedTask(event.task);this.history.push(decoded?.prompt??event.task);if(this.historyIndex!==undefined)this.restoreHistory();this.entries.push({role:'You',text:decoded?.prompt??event.task,status:decoded?`${decoded.attachments.length} attached snapshot(s)`:''});this.active={role:'Pan',text:'',status:event.taskKind==='repository_overview'?'Reading public repository':'Waiting for model'};this.entries.push(this.active);}
   if(event.type==='model.turn_started'){this.turnText='';if(this.active){this.active.text='';this.active.status='Responding · provisional';}}
   if(event.type==='model.turn_settled'&&this.active){if(!event.failure)this.active.text=event.text;this.active.status=event.failure?'Partial response':'Response received · provisional';const hint=credentialGuidance(event.failure,this.options.provider,this.options.credentialSource);if(hint){this.entries.push({role:'Notice',status:'Configuration required',text:hint});}}
   if(event.type==='tool.started'&&event.runId===this.runId){if(!this.activityEntry||this.activities.get(this.activityEntry)?.runId!==event.runId){const entry:Entry={role:'Tool',text:'',status:'Activity'};this.entries.push(entry);this.activityEntry=entry;this.activities.set(entry,new ToolActivity(event.runId));}this.activities.get(this.activityEntry)!.observe(event);this.updateActivity();}
@@ -264,11 +271,23 @@ export class DailyWorkspace {
  private progress(event:SessionProgress):void {if(!this.active)return;this.turnText+=event.text;this.active.text=this.turnText;this.draw();}
  private settle(result:TaskRunResult):void {
   const activity=this.activityEntry && this.activities.get(this.activityEntry);
+  activity?.seal();
+  if(activity&&this.activityEntry)this.activityEntry.text=activity.settledSummary;
+  const evidence=(activity??new ToolActivity(result.runId)).comparison(this.task,result.status);
+  if(evidence)this.entries.push({role:'Notice',status:'Comparison',text:evidence});
   if(result.status!=='completed' && result.toolCalls>0 &&
     !(activity?.runId===result.runId && activity.confirmedReadOnly(result.toolCalls))){
    this.entries.push({role:'Notice',status:'Check prior effects',text:`${result.toolCalls} admitted tool call(s). Inspect :replay ${result.runId} and the workspace before submitting another task. Pan has not retried these actions.`});
   }
-  if(this.active){if(result.finalText)this.active.text=result.finalText;this.active.status=result.status==='completed'?'Completed':`Partial response · ${terminalText(result.status)}`;this.active=undefined;}this.notice=result.status==='completed'?'Completed · next draft Not submitted':`Partial response · ${terminalText(result.status)}`;this.draw();}
+  const status=result.status==='completed'?(evidence?'Model turn ended':'Completed'):`Partial response · ${terminalText(result.status)}`;
+  if(this.active){
+   if(result.finalText)this.active.text=result.finalText;
+   this.active.status=status;
+   this.active=undefined;
+  }
+  this.notice=evidence?status+' · :details':status==='Completed'?'Completed · next draft Not submitted':status;
+  this.draw();
+ }
  private chips():string[]{return this.selected.map((item,i)=>{const parts=item.path.split('/');let n=1;while(n<parts.length&&this.selected.some((other,j)=>j!==i&&other.path.split('/').slice(-n).join('/')===parts.slice(-n).join('/')))n++;return `${this.focus==='attachments'&&i===this.chip?'>':''}[${terminalText(parts.slice(-n).join('/'))}]`;});}
  private primaryLine():string {
   const restore=this.modal?'\x1b[?1049l':'';

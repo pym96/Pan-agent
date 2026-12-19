@@ -23,3 +23,7 @@ See the [#42 guide](../../../docs/design/native-compact-tui.md) for the offline 
 [framed-input.ts](framed-input.ts) owns bounded incremental compatibility input framing.
 
 [Copy output](copy-output.ts) sanitizes explicit clipboard payloads and produces the private text-file fallback. The daily workspace commits finalized messages to the terminal’s primary buffer. The current line shows the live draft or model preview. Pickers, approvals and multiline editing temporarily use a separate screen that is discarded when the view closes.
+
+[Tool activity](tool-activity.ts) validates recorded [v1 results](../protocol/README.md#tool-results-v1) before displaying diagnostics. The daily transcript highlights one failure, prioritizing uncertain effects. Open activity, `:details` or `:replay RUN_ID` for codes, recovery and effects in call order. Historical results keep their recorded error flags. Malformed v1 successes count as unverified. Explicit copies still include retained public tool output. Treat tool output and model text as untrusted.
+
+For local and public comparisons, the source notice counts distinct named files, recorded snapshots and requested URLs with nonblank text. Repeated reads, page references and unrelated results add no sources. A retrieved excerpt can be incomplete. The notice does not evaluate the model’s analysis. It never dispatches another tool or changes run status.

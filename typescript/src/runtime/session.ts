@@ -30,7 +30,7 @@ export type {
 	TerminalStatus,
 } from "./agent-kernel.ts";
 
-const comparisonHint = "\nCompare the supplied sources. For public evidence use only supplied URLs with exact queries or standard GitHub repository endpoints. Prefer attached snapshots when supplied. If read is available, use it with a relative path without @. For @path/ read path/SKILL.md, and for a skill @name use .agents/skills/name/SKILL.md. If unavailable, ask for an accessible workspace file. Never send local contents in URLs.";
+const comparisonHint = "\nCompare the supplied sources. For public evidence use only supplied URLs with exact queries or standard GitHub repository endpoints. Prefer attached snapshots when supplied. If read is available, use it with a relative path without @. For @path/ read path/SKILL.md, and for a skill @name use .agents/skills/name/SKILL.md. If unavailable, ask for an accessible workspace file. Never send local contents in URLs. Report only supported findings from actual source text. If evidence is missing, keep useful observations, name the gaps, and ask for the missing file, public URL or text. Never infer agreement or differences from unavailable sources.";
 
 function archiveStateFor(status: TerminalStatus): ArchiveSettledState {
 	switch (status) {

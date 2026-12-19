@@ -6,6 +6,8 @@ export type RepositoryRead = (slug: string, part: RepositoryPart, signal: AbortS
 interface ComparisonScope {
   readonly files: ReadonlySet<string>;
   readonly urls: ReadonlySet<string>;
+  // Count operator links separately from extra permitted repository endpoints.
+  readonly suppliedUrls: ReadonlySet<string>;
 }
 export interface RepositoryQuestion { slug?: string; problem?: string; modelRead?: true; comparison?: ComparisonScope; }
 const usage = "Use /repo https://github.com/OWNER/REPO with the public repository root URL, without credentials, a query or a fragment.";
@@ -188,7 +190,8 @@ export function repositoryQuestion(task: string): RepositoryQuestion | undefined
         // could substitute changed contents or follow instructions in the snapshot.
         if (!files.size && !attached) return {modelRead:true};
         const questionMark = proseQuestionMark && link.endsWith("?") && trimPunctuation ? link : undefined;
-        return {modelRead:true, comparison:{files, urls:comparisonUrls(links, questionMark)}};
+        const suppliedUrls = new Set(links.map(raw => documentUrl(raw).href));
+        return {modelRead:true, comparison:{files, urls:comparisonUrls(links, questionMark), suppliedUrls}};
       }
       if (links.length !== 1 || !repoRoot || (words && !broad)) return {modelRead: true};
     }

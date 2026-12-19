@@ -101,6 +101,7 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 		if (record.type === "tool.settled") write(`  ${record.isError === true ? "✗ Error" : "✓ Returned"} ${terminalText(str(record.toolName))} · :details`);
 	}
 	function toolActivity(): ToolActivity {
+		if (archived) return ToolActivity.replay(records, selectedId ?? "");
 		const tools = new ToolActivity(selectedId ?? "");
 		for (const record of records) tools.observe(record);
 		return tools;
@@ -149,7 +150,11 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 			records = structuredClone([...retained]); result = undefined; archived = true; selectedId = runId; renderedAccepted = undefined; transientFailed = ""; preview = ""; turn = 0;
 			write(`Archived replay ${terminalText(runId)} · archived · zero execution`);
 			write("Transient previews are not recorded; replay shows retained settled data only.");
-			for (const record of records) progress(record);
+			// The daily workspace renders its own read-only overlay.
+			if (workspace()) return;
+			const tools = toolActivity();
+			for (const record of records) if (record.type === "run.started") progress(record);
+			emit(tools.lines);
 			summary();
 		},
 		details(copy) {
@@ -159,7 +164,11 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 			line(`Run details ${terminalText(selectedId)} · ${archived ? "archived" : "live"}`);
 			line(`Admitted tool calls ${result?.toolCalls ?? missing} · Tool start events ${count("tool.started")} · Tool results ${count("tool.settled")}`);
 			line(`Model calls ${result?.modelCalls ?? missing} · Model start events ${count("model.turn_started")} · Model result events ${count("model.turn_settled")}`);
-			line(toolActivity().outcomes);
+			const tools = toolActivity();
+			line(tools.outcomes);
+			for (const [i, diagnostic] of tools.lines.entries()) {
+				if (tools.calls[i]?.outcome?.kind === "failure") line(diagnostic);
+			}
 			const policyHash = result?.policyHash ?? records.find(record => record.type === "execution.boundary")?.policyHash;
 			if (typeof policyHash === "string" && /^[a-f0-9]{64}$/.test(policyHash)) field("Sandbox policy SHA-256", policyHash);
 			for (const record of records) {
@@ -173,12 +182,20 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 						field("Public model text", str(record.text));
 						if (record.failure) field("Model error", JSON.stringify(selected(record.failure, ["category", "detail", "retryable"]))); break;
 					case "tool.started":
+						if (tools.lookup(record.toolCallId)?.malformed) break;
 						field("Tool start event (not proof of execution)", `${str(record.toolName)} · call=${str(record.toolCallId)}`);
-						field("Full arguments", JSON.stringify(publicArguments(record.arguments), null, 2)); break;
-					case "tool.settled":
+						field("Full arguments", JSON.stringify(publicArguments(record.arguments), null, 2) ?? missing); break;
+					case "tool.settled": {
+						const call = tools.lookup(record.toolCallId);
+						if (!call || call.malformed || typeof record.isError !== "boolean") {
+							line("Tool result: diagnostic unavailable");
+							break;
+						}
+						if (call.outcome?.kind === "success") line("Reported effect=" + call.outcome.effect);
 						field(record.isError === true ? "Tool result: error" : "Tool result: success", `${str(record.toolName)} · call=${str(record.toolCallId)}`);
 						field("Full tool result", str(record.text));
 						field("Tool result metadata", JSON.stringify(selected(record.details, ["path", "bytes", "edits", "command", "cwd", "stdout", "stderr", "exitCode", "signal", "status", "spawned"]))); break;
+					}
 					case "repository.overview": field("Public repository read", `${str(record.transport)} · requests ${record.requests}\n${str(record.text)}`); break;
 					case "run.terminal": field("Terminal", `${str(record.status)} · ${str(record.reason)}`); break;
 					case "run.settled": field("Archive settlement", `${str(record.settled_state)} · ${str(record.reason)}`); break;

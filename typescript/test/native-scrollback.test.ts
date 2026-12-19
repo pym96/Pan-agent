@@ -1,3 +1,6 @@
+import { createWebFetch } from '../src/tools/web-fetch.ts';
+import { Denied } from '../src/sandbox/native/network.ts';
+import { attachmentHash, prepareAttachedTask } from '../src/input/task-envelope.ts';
 import assert from 'node:assert/strict';
 import headless from '@xterm/headless';
 import { test } from 'node:test';
@@ -138,4 +141,95 @@ test('native buffer preserves shell and finalized logical lines through streams,
   assert.match(retained,/Pan closed/);
   assert.equal(input.isRaw,false);
  } finally {terminal.dispose();}
+});
+
+test('PART1 comparison evidence follows recorded retrieval, independently of model prose and run status', async t => {
+ const workspace=await mkdtemp(join(tmpdir(),'pan-compare-'));
+ const archiveStore=await RunArchiveStore.open(join(workspace,'archive'));
+ await writeFile(join(workspace,'local.md'),'Local only');
+ const url='https://docs.example.org/public';
+ const mode='native-macos-public';
+ let available=false, requests=0;
+ const web=createWebFetch({mode:()=>mode, githubProxy:false, repository:async()=>assert.fail(),
+  document:async source=>{
+   requests++;
+   if(!available)throw new Denied('private-failure');
+   return {text:'Public only',finalUrl:source.href};
+  }});
+ const {adapter,faux}=scriptedAdapter();
+ const presentation=createCompactPresentation();
+ const session=new GeneralAgentSession({kernel:'native',adapter,systemPrompt:'offline',
+  tools:[...createPanTrustedLocalTools(workspace).tools,web],
+  repository:{native:true,proxy:false,read:async()=>assert.fail()},
+  executionBoundary:{identity:{executionMode:mode},async start(){},async stop(){},cancel(){}},
+  memory:{archiveStore,runbook:async()=>({content:'',revision:'sha256:'+'0'.repeat(64)})},
+  onObservation:e=>presentation.observe(e)});
+ t.after(async()=>{await session.close();await rm(workspace,{recursive:true,force:true});});
+ const output=Object.assign(new PassThrough(),{isTTY:true,columns:40,rows:12});
+ output.resume();
+ const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode(){}});
+ const ui=new DailyWorkspace({input,output,workspace,presentation,session,archiveStore,model:'fixture',provider:'faux'} as unknown as TuiOptions);
+ session.setApprovalChannel(async r=>({requestId:r.requestId,decision:'allow-once'}));
+ let serial=0;
+ const read=(path:string)=>call('read',{path},{id:'r'+ ++serial});
+ const fetch=()=>call('web_fetch',{url},{id:'w'+ ++serial});
+ const task='Compare local.md with '+url;
+ const missing='Compare local @skills/a/ with '+url;
+ async function run(prompt:string,calls:ReturnType<typeof call>[],final=response('I compared everything.')) {
+  const begin=ui.entries.length, before=requests;
+  faux.setResponses([...(calls.length?[response(calls,{stopReason:'tool_calls'})]:[]),final]);
+  const result=await session.runTask(prompt);
+  presentation.settle(result);
+  const display=ui.entries.slice(begin).map(e=>e.status+' '+e.text).join('\n');
+  assert.equal(result.toolCalls,calls.length,display);
+  assert.equal(requests-before,calls.filter(c=>c.name==='web_fetch').length);
+  assert.doesNotMatch(display,/\b(sources? verified|comparison completed)\b/i);
+  assert.doesNotMatch(display,/private-failure|destination_denied|file_not_found/);
+  const content=JSON.stringify(faux.state.requests.at(-1)!.context.messages.filter(m=>m.role==='tool_result'));
+  const records=await archiveStore.readArchive(result.runId);
+  await (ui as unknown as {command(s:string):Promise<void>}).command(':replay '+result.runId);
+  const replay=ui.overlay!.lines.join('\n');
+  ui.overlay=undefined;
+  assert.deepEqual(await archiveStore.readArchive(result.runId),records);
+  assert.equal(faux.state.callCount,calls.length?2:1);
+  return {display,replay,content,result};
+ }
+ const partial=await run(task,[read('local.md'),fetch()]);
+ for(const text of [partial.display,partial.replay]){
+  assert.match(text,/Partial evidence.*Local.*1\/1.*Web.*failed/i);
+  assert.match(text,/supply.*public/i);
+ }
+ assert.match(partial.content,/Local only/);
+ assert.match(partial.replay,/destination_denied.*ask_operator/);
+ assert.match(faux.state.requests[1]!.context.systemPrompt,/only supported findings/);
+ const blocked=await run(missing,[read('skills/a/SKILL.md'),fetch()],response(''));
+ assert.match(blocked.display,/Evidence unavailable.*Local.*failed.*Web.*failed/i);
+ assert.match(blocked.replay,/file_not_found.*ask_for_path/);
+ const untried=await run(task,[]);
+ assert.match(untried.display,/Evidence unavailable.*Local.*not attempted.*Web.*not attempted/i);
+ const attached=prepareAttachedTask('Compare attachment with '+url,[{path:'a',text:'hi',bytes:2,sha256:attachmentHash('hi')}]);
+ assert.match((await run(attached,[fetch()])).display,/Partial evidence.*snapshot.*Web.*failed/i);
+ available=true;
+ const localFailure=await run(missing,[read('skills/a/SKILL.md'),fetch()]);
+ assert.match(localFailure.display,/Partial evidence.*Local.*failed.*Web.*text/i);
+ assert.match(localFailure.content,/Public only/);
+ const late=await run(task,[read('local.md'),fetch()],response('',{stopReason:'error',errorMessage:'provider_transport'}));
+ assert.match(late.display,/model_error/);
+ assert.match(late.replay,/Partial response · model_error/);
+ assert.match(late.display,/Local.*1\/1.*Web.*text.*:details/i);
+ assert.equal(late.result.reason,'provider_transport');
+ const recovered=await run(task,[read('wrong'),read('local.md'),fetch()]);
+ assert.match(recovered.display,/Local.*1\/1.*Web.*text/i);
+ assert.doesNotMatch(recovered.display,/Partial evidence|Evidence unavailable/);
+ const multi=await run('Compare local local.md with '+url+' and https://docs.example.org/other',[read('local.md'),fetch()]);
+ assert.match(multi.display,/Partial evidence.*Local text 1\/1.*Web text from 1\/2/);
+ await writeFile(join(workspace,'second.md'),'  ');
+ const twoFiles='Compare local @local.md and @second.md with '+url;
+ const empty=await run(twoFiles,[read('local.md'),read('./local.md'),read('second.md'),fetch()]);
+ assert.match(empty.display,/Partial evidence.*Local text 1\/2.*Web text received/);
+ const skipped=await run(twoFiles,[read('local.md'),fetch()]);
+ assert.match(skipped.display,/Partial evidence.*Local text 1\/2/);
+ const good=await run(task,[read('local.md'),fetch()]);
+ assert.match(good.display,/2 succeeded · 0 failed/);
+ assert.doesNotMatch(good.display,/evidence|:details/i);
 });
