@@ -94,7 +94,16 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 			if (full) field("Recorded snapshot content", item.text);
 		}
 	}
+	let liveTools = new ToolActivity("");
 	function progress(record: Record<string, unknown>): void {
+		if (!archived) {
+			if (record.type === "run.started") liveTools = new ToolActivity(str(record.runId));
+			liveTools.observe(record);
+			if (record.type === "tool.settled") {
+				const call = liveTools.lookup(record.toolCallId);
+				if (!call || call.malformed) { write("  Diagnostic unavailable · Verify effects before retrying · :details"); return; }
+			}
+		}
 		if (record.type === "run.started") { write(record.taskKind === "repository_overview" ? "Reading public repository" : "Task running"); attachedTask(str(record.task), false); }
 		if (record.type === "model.turn_started") write("  · Waiting for model");
 		if (record.type === "tool.started") write(`  · ${terminalText(str(record.toolName))} ${identifierPreview(identifier(record))} · Waiting for tool · :details`);
@@ -102,6 +111,7 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 	}
 	function toolActivity(): ToolActivity {
 		if (archived) return ToolActivity.replay(records, selectedId ?? "");
+		if (!workspace()) return liveTools;
 		const tools = new ToolActivity(selectedId ?? "");
 		for (const record of records) tools.observe(record);
 		return tools;
@@ -167,7 +177,7 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 			const tools = toolActivity();
 			line(tools.outcomes);
 			for (const [i, diagnostic] of tools.lines.entries()) {
-				if (tools.calls[i]?.outcome?.kind === "failure") line(diagnostic);
+				if (tools.calls[i]?.malformed || tools.calls[i]?.outcome?.kind === "failure") line(diagnostic);
 			}
 			const policyHash = result?.policyHash ?? records.find(record => record.type === "execution.boundary")?.policyHash;
 			if (typeof policyHash === "string" && /^[a-f0-9]{64}$/.test(policyHash)) field("Sandbox policy SHA-256", policyHash);

@@ -213,3 +213,36 @@ test('VIEW1 incompatible or altered outcomes cannot smuggle diagnostics, bless s
   }
  }
 });
+
+test('VIEW1 effects and cause must agree with the receipt before reporting recovery or absence of effects',()=>{
+ const runId='receipts';
+ const changes={directories:['example'],fileCreated:false,contentWritten:false};
+ const shell={spawned:true,exitCode:2,status:'failed'};
+ for(const [toolName,outcome,details] of [
+  ['edit',toolFailure('file_error'),{effects:{...changes,directories:[],contentWritten:true}}],
+  ['write',toolFailure('approval_invalidated'),{effects:changes}],
+  ['write',toolFailure('file_error'),{effects:{...changes,directories:[],fileCreated:true}}],
+  ['write',toolFailure('file_error'),{effects:{directories:'not an array'}}],
+  ['bash',toolFailure('shell_exit'),shell],
+  ['bash',toolFailure('shell_exit','unknown'),{...shell,exitCode:0}],
+  ['bash',toolFailure('approval_denied','unknown'),shell],
+  ['bash',toolFailure('cancelled'),{spawned:true,status:'cancelled'}],
+  ['bash',toolFailure('shell_timeout','partial'),{spawned:true}],
+  ['web_fetch',toolFailure('unsupported_target'),{}],
+  ['web_fetch',toolFailure('approval_denied'),{}],
+  ['read',toolFailure('file_error','partial'),{}],
+ ] as const){
+  const ids={runId,toolName,toolCallId:'bad'};
+  const records=[{type:'run.started',runId},{type:'tool.started',...ids,arguments:{}},
+   {type:'tool.settled',...ids,text:'RAW',details,outcome,isError:true},{type:'run.terminal',runId}];
+  const replay=ToolActivity.replay(records,runId);
+  assert.match(replay.settledSummary,/0 succeeded · 1 failed.*Verify effects/);
+  const p=createCompactPresentation(),copy:string[]=[];
+  p.replay(records,runId);
+  p.details(line=>copy.push(line));
+  for(const lines of [replay.lines,replay.copyLines,copy]){
+   assert.match(lines.join('\n'),/effect=unknown/);
+   assert.doesNotMatch(lines.join('\n'),/RAW|effect=none|effect=partial|check_command|regular file/);
+  }
+ }
+});

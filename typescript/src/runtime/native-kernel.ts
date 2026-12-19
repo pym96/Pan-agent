@@ -170,7 +170,16 @@ export class NativeKernel implements AgentKernel {
             const result = reused ?? await this.executeTool(call, controller.signal, tools);
             await this.checkpoint?.settled?.(result);
             this.messages.push(result);
-            if (!reused) await request.onObservation({type:"tool.settled",runId:request.runId,toolCallId:call.id,toolName:call.name,isError:result.isError,outcome:result.outcome,text:resultText(result.content),...(result.details === undefined ? {} : {details:result.details})});
+            if (!reused) {
+                // Keep web arguments redacted. Only a validated body can seed a
+                // reference in the view, including the default first page.
+                const offset = call.arguments.offset === undefined ? 0 : call.arguments.offset;
+                const page = result.outcome?.kind === "success" && result.outcome.data.kind === "web_fetch"
+                    && typeof offset === "number" && Number.isSafeInteger(offset) && offset >= 0 ? {pageOffset:offset} : {};
+                await request.onObservation({type:"tool.settled",runId:request.runId,toolCallId:call.id,toolName:call.name,
+                    isError:result.isError,outcome:result.outcome,text:resultText(result.content),...page,
+                    ...(result.details === undefined ? {} : {details:result.details})});
+            }
         };
 		try {
 			if (this.seededContextError) return terminal("model_error", this.seededContextError);

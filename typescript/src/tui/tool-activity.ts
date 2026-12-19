@@ -1,7 +1,8 @@
 import { basename } from 'node:path';
 import { decodeAttachedTask } from '../input/task-envelope.ts';
 import type { JsonObject, ToolOutcome, ToolResult } from '../protocol/canonical-protocol.ts';
-import { validateToolOutcome } from '../protocol/tool-outcome.ts';
+import { documentUrl } from '../sandbox/native/network.ts';
+import { validatePageHistory, validateToolOutcome } from '../protocol/tool-outcome.ts';
 import { repositoryQuestion } from '../runtime/repository-overview.ts';
 import { terminalText } from './daily-editor.ts';
 
@@ -12,22 +13,54 @@ type Call = {
  outcome?: ToolOutcome; malformed?: boolean; webTextFrom?: string; localTextFrom?: string;
 };
 
+function object(value: unknown): value is JsonObject {
+ return !!value && typeof value==='object' && !Array.isArray(value);
+}
+
 // A known code alone is insufficient. For example, a web failure cannot
 // explain a local read. Generic validation and policy failures span tools.
-function compatible(name: string, failure: Failure): boolean {
- const {code,category}=failure;
- if(code.startsWith('shell_'))return name==='bash';
- if(code.startsWith('mcp_'))return name==='mcp_report';
+function compatible({name,id}: Call, failure: Failure, details: ToolResult['details']): boolean {
+ const {code,category,effect}=failure;
+ const file=['read','write','edit'].includes(name);
+ const mutating=name==='write'||name==='edit';
+ if(effect==='partial' && !mutating)return false;
+ if(details!==undefined){
+  if(!object(details)||details.status==='completed')return false;
+  const audit=details.authorization;
+  if(audit!==undefined && (!object(audit)||audit.callId!==id||audit.tool!==name))return false;
+  const effects=details.effects;
+  if(effects!==undefined){
+   if(!file||!object(effects)
+    ||!Array.isArray(effects.directories)||!effects.directories.every(p=>typeof p==='string')
+    ||typeof effects.fileCreated!=='boolean'||typeof effects.contentWritten!=='boolean')return false;
+   const changed=effects.directories.length>0||effects.fileCreated||effects.contentWritten;
+   if(changed!==(effect==='partial'))return false;
+  }
+  if(details.spawned!==undefined && (name!=='bash'||typeof details.spawned!=='boolean'))return false;
+  if(name==='bash'){
+   const executed=details.spawned===true || details.exitCode!=null || details.signal!=null;
+   if(executed && (effect!=='unknown'||code.startsWith('approval_')||code==='permission_denied'||code==='invalid_input'))return false;
+   if(code==='shell_exit' && (details.spawned===false || details.signal!=null ||
+    details.status!==undefined && details.status!=='failed' ||
+    details.exitCode!==undefined && (typeof details.exitCode!=='number'||!Number.isInteger(details.exitCode)||details.exitCode<=0||details.exitCode>255)))return false;
+  }
+  if(name==='mcp_report' && details.requestId!==undefined && effect!=='unknown')return false;
+ }
+ if(code.startsWith('shell_'))return name==='bash' && effect==='unknown';
+ if(code.startsWith('mcp_'))return name==='mcp_report' && (code!=='mcp_call_uncertain'||effect==='unknown');
  if(category==='upstream'||category==='transport'||code==='destination_denied'||code==='document_denied')return name==='web_fetch';
- if(code==='edit_conflict')return name==='edit';
+ if(code==='invalid_output' && (mutating||name==='bash'))return effect==='unknown';
+ if(code==='edit_conflict')return name==='edit' && effect==='none';
  if(code==='repeated_missing')return name==='read';
- if(code==='file_error'||code==='file_not_found')return ['read','write','edit'].includes(name);
+ if(code==='file_error'||code==='file_not_found'||code==='unsupported_target')return file;
+ if(code==='scope_denied')return name==='read'||name==='web_fetch';
+ if(code.startsWith('approval_'))return name!=='web_fetch';
  return true;
 }
 
 // A replayed record is untyped. Recheck the version, flag, exact diagnostics
 // and success receipt before using it. No error text participates in recovery.
-function inspect(call: Call, event: Record<string,unknown>): void {
+function inspect(call: Call, event: Record<string,unknown>, pages: Map<string,string>): void {
  const text = typeof event.text === 'string' ? event.text : undefined;
  if(event.outcome !== undefined){
   try {
@@ -36,13 +69,33 @@ function inspect(call: Call, event: Record<string,unknown>): void {
    const result:ToolResult = {toolName:call.name,toolCallId:call.id,isError:event.isError===true,
     content:[{type:'text',text:text??''}],details:event.details as ToolResult['details'],outcome};
    validateToolOutcome(result,call.args);
-   if(outcome.kind==='failure'&&!compatible(call.name,outcome))throw Error();
+   if(event.pageOffset!==undefined && (outcome.kind!=='success'||outcome.data.kind!=='web_fetch'))throw Error();
+   if(outcome.kind==='failure'&&!compatible(call,outcome,result.details))throw Error();
    if(outcome.kind==='success' && outcome.data.kind==='read' && text?.trim() && typeof call.args?.path==='string'){
     call.localTextFrom=call.args.path.replace(/^\.\//,'');
    }
-   if(outcome.kind==='success' && outcome.data.kind==='web_fetch'){
+   if(outcome.kind==='success' && (outcome.data.kind==='web_fetch'||outcome.data.kind==='page_reference')){
     const page=JSON.parse(text!);
-    if(page.untrustedDocument.trim())call.webTextFrom=page.requestedUrl;
+    const url=documentUrl(page.requestedUrl).href;
+    const requested=call.args?.url;
+    if(requested!==undefined && requested!=='[see settled source]' && documentUrl(requested).href!==url)throw Error();
+    if(outcome.data.kind==='page_reference'){
+     if(call.args?.offset!==undefined && call.args.offset!==outcome.data.offset)throw Error();
+     validatePageHistory(result,{url,offset:outcome.data.offset},pages);
+    }else{
+     documentUrl(page.source);
+     // Older archives omitted the offset. Their bodies remain readable, but
+     // absence cannot establish that a later reference matches page zero.
+     const offset=event.pageOffset===undefined?call.args?.offset:event.pageOffset;
+     if(page.offset!==undefined && page.offset!==offset)throw Error();
+     if(offset!==undefined){
+      if(typeof offset!=='number'||!Number.isSafeInteger(offset)||offset<0 ||
+       call.args?.offset!==undefined && call.args.offset!==offset ||
+       page.nextOffset!==undefined && page.nextOffset<=offset)throw Error();
+      validatePageHistory(result,{url,offset},pages);
+     }
+     if(page.untrustedDocument.trim())call.webTextFrom=url;
+    }
    }
    call.outcome=outcome;
   } catch {
@@ -63,7 +116,6 @@ function guidance(failure: Failure): string {
   case 'destination_denied': return 'Public destination denied. Check DNS or supply the document.';
   case 'transport_timeout': return reason+' Check connectivity.';
   case 'permission_denied': case 'approval_denied': case 'cancelled': return reason+' Stop here.';
-  case 'shell_exit': case 'shell_failed': case 'shell_timeout': return reason+' Check the command.';
   case 'approval_unavailable': case 'approval_invalidated':
   case 'mcp_unavailable': case 'mcp_tool_error': case 'mcp_rpc_error': case 'mcp_call_uncertain':
    return reason+' Ask the operator.';
@@ -74,6 +126,7 @@ function guidance(failure: Failure): string {
 /** Display-only state. Retains labels and the public result text exposed by :details. */
 export class ToolActivity {
  readonly calls: Call[] = [];
+ private readonly pages = new Map<string,string>();
  private readonly byId = new Map<string, Call>();
  private firstRunning = 0;
  private settled = 0;
@@ -99,7 +152,7 @@ export class ToolActivity {
   }else{
    if(!previous||previous.name!==event.toolName||previous.status!=='Running'||typeof event.isError!=='boolean'){this.invalid=true;return;}
    previous.status=event.isError?'Error':'Returned';this.latest=previous;
-   inspect(previous,event);
+   inspect(previous,event,this.pages);
    delete previous.args;
    if(previous.malformed&&!event.isError)this.unverified++;
    this.settled++;
@@ -110,7 +163,7 @@ export class ToolActivity {
    }
   }
  }
- seal(): void {if(this.settled !== this.calls.length)this.invalid=true;}
+ seal(): void {this.pages.clear();if(this.settled !== this.calls.length)this.invalid=true;}
  confirmedReadOnly(admitted: number): boolean {
   return !this.invalid && admitted === this.settled && admitted === this.calls.length &&
     this.calls.every(call => !call.malformed && (call.name === 'read' || call.name === 'web_fetch'));
@@ -120,6 +173,7 @@ export class ToolActivity {
  }
  get summary(): string {
   if(this.invalid)return 'Activity unavailable · inconsistent records · View activity';
+  if(this.latest?.malformed)return this.outcomes+' · Diagnostic unavailable · :details';
   const running=this.calls[this.firstRunning];
   return running?`running ${terminalText(running.name)} · ${this.outcomes} · View activity`:`${this.outcomes} · latest ${this.latest?.label??'unavailable'} · View activity`;
  }
@@ -127,16 +181,18 @@ export class ToolActivity {
  get settledSummary(): string {
   if(this.invalid||(!this.failed&&!this.unverified))return this.summary;
   let primary:Failure|undefined;
-  let name='',laterResult=false;
+  let name='',laterResult=false,uncertain=false;
   for(const call of this.calls){
+   if(call.malformed)uncertain=true;
    const o=call.outcome;
    if(o?.kind==='success' && call.name===name)laterResult=true;
    if(o?.kind!=='failure')continue;
    if(o.effect!=='none'){primary=o;laterResult=false;break;}
    if(!primary){primary=o;name=call.name;}
   }
-  const reason=primary?(laterResult?'Earlier attempt: ':'')+guidance(primary):'Diagnostic unavailable. Check prior effects.';
-  return this.outcomes+' · '+reason+' · :details';
+  const reason=primary?(laterResult?'Earlier attempt: ':'')+guidance(primary):'Diagnostic unavailable.';
+  const caution=uncertain && (!primary || primary.effect==='none')?' Verify effects before retrying.':!primary?' Check prior effects.':'';
+  return this.outcomes+' · '+reason+caution+' · :details';
  }
  comparison(task: string, status: unknown): string | undefined {
   const scope=repositoryQuestion(task)?.comparison;
@@ -182,7 +238,7 @@ export class ToolActivity {
   if(this.invalid)return ['Activity unavailable · inconsistent records'];
   return this.calls.map((call,i)=>{
    const o=call.outcome;
-   if(call.malformed)return `${i+1}. Diagnostic unavailable · ${call.status}`;
+   if(call.malformed)return `${i+1}. Diagnostic unavailable · effect=unknown · Verify effects before retrying. · ${call.status}`;
    if(o?.kind==='failure'){
     const name=['read','write','edit','web_fetch','bash','mcp_report','retrieve'].includes(call.name)?call.name:'tool';
     return `${i+1}. ${name} · ${o.code} · recovery=${o.recovery} · effect=${o.effect} · Error`;

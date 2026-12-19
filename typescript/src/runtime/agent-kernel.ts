@@ -39,6 +39,8 @@ export type SessionObservation =
 			text: string;
 			details?: JsonValue;
 			outcome?: ToolOutcome;
+			/** Exact start of a validated document body. Absent on pre-offset archives. */
+			pageOffset?: number;
 	  }
 	| { type: "run.terminal"; runId: string; status: TerminalStatus; reason: string };
 

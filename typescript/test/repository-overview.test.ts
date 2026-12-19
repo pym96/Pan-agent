@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { ToolActivity } from "../src/tui/tool-activity.ts";
 import { RunArchiveStore } from "../src/memory/run-archive.ts";
 import { GeneralAgentSession } from "../src/runtime/session.ts";
 import { repositoryOverview, repositoryQuestion, type RepositoryRead } from "../src/runtime/repository-overview.ts";
@@ -415,6 +416,25 @@ test("PAGE-1 successful windows are reused only within a task, with progress, bu
     page("fresh",api,12000),response("done")]);
   const result=await session.runTask("Which examples does "+url+" show?");
   assert.equal(result.toolCalls,13);
+  const archive = await (await RunArchiveStore.open(join(root,"memory"))).readArchive(result.runId);
+  assert.equal(ToolActivity.replay(archive,result.runId).outcomes,"12 succeeded · 1 failed");
+  const events=archive.filter(r=>r.type==="tool.settled");
+  const project=(...selected:Record<string,unknown>[])=>{
+    const rows=selected.flatMap(e=>[archive.find(r=>r.type==="tool.started" && r.toolCallId===e.toolCallId)!,e]);
+    return ToolActivity.replay([archive.find(e=>e.type==="run.started")!,...rows,archive.find(e=>e.type==="run.terminal")!],result.runId);
+  };
+  const [first,repeat,next,again,wrongURL]=[events[0]!,events[1]!,events[7]!,events[8]!,events[12]!];
+  for(const view of [project(repeat),project(first,again),project(next,repeat),project(first,wrongURL),
+     project({...first,pageOffset:undefined},repeat),project({...first,pageOffset:42},repeat),
+     project({...first,details:{}},repeat),project(first,{...repeat,text:String(repeat.text).replace("Already","Fake")})]){
+    assert.match(view.lines.at(-1)!,/Unverified/);
+    assert.doesNotMatch(view.copyLines.join("\n"),/Already read|Fake/);
+  }
+  assert.equal(project(first,repeat).outcomes,"2 succeeded · 0 failed");
+  assert.equal(project(next,again).outcomes,"2 succeeded · 0 failed");
+  assert.equal(first.pageOffset,0);
+  assert.equal(next.pageOffset,12000);
+  assert.equal(repeat.pageOffset,undefined);
   assert.deepEqual(upstream,["README","README",query1+" 0",query1+" 0",query2+" 0"]);
   const results=faux.state.requests.at(-1)!.context.messages.filter(m=>m.role==="tool_result");
   const block=(n:number)=>{const content=results[n]!.content[0];assert.ok(content?.type==="text");return content.text;};
