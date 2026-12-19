@@ -298,3 +298,55 @@ test("SHAPE1: a separately approved fallback pwd keeps its plain result",async t
     assert.equal(f.requests.at(-1)![0]!.content,f.work);
   } finally { await fallback.stop("done"); }
 });
+
+for (const provider of ["kimi","deepseek"] as const) {
+  test(`SHAPE1 ${provider}: only a matching accepted page can support a reference`, async t=>{
+    const base = "https://docs.example.org/page";
+    const a = fetch(base), b = fetch(base+"?q=1");
+    const next:Call = ["web_fetch",{url:base,offset:12000}];
+    const f = await fixture(t,provider,[[a],[a],[a],[b],[b],[b],[next],[next],[next],[],[a],[a],[a],[]]);
+    let calls=0;
+    const gets:string[]=[];
+    const web = createWebFetch({mode:()=>mode,githubProxy:false,repository:async()=>assert.fail(),
+      document:async (u,_,offset)=>{
+        gets.push(u.href+"#"+offset);
+        return {text:"actual-"+gets.length,finalUrl:u.href};
+      }});
+    const wrapped:AgentTool = {...web,async execute(i){
+      calls++;
+      if (calls===4 || calls===7 || calls===10) return {content:[{type:"text",text:JSON.stringify({
+        requestedUrl:i.arguments.url,offset:i.arguments.offset??0,
+        notice:"Already read this page in this task. Use the earlier result. End of document.",
+      })}]};
+      const page = await web.execute(i);
+      if (calls===1) return {...page,details:{...page.details as JsonObject,truncated:true}};
+      return page;
+    }};
+    const session=f.start([wrapped]);
+    const r=await session.runTask("Check explicit pages");
+    assert.equal(r.status,"completed",r.reason);
+    assert.deepEqual([calls,r.toolCalls,r.modelCalls],[9,9,10]);
+    assert.deepEqual(f.causes(),Array(3).fill(["invalid_output","web_fetch","page_reference"]).flat());
+    assert.deepEqual(gets,[base+"#0",base+"#0",base+"?q=1#0",base+"#12000"]);
+    const wire=f.wire();
+    assert.doesNotMatch(JSON.stringify(wire),/actual-1/);
+    for (const [n,index] of [1,4,7].entries()) {
+      assert.equal(JSON.parse(wire[index]!).untrustedDocument,"actual-"+(n+2));
+      assert.match(wire[index+1]!,/Already read/);
+    }
+    assert.equal((await session.runTask("Fresh task with first-call reference")).status,"completed");
+    assert.deepEqual(f.causes().slice(-3),["invalid_output","web_fetch","page_reference"]);
+    assert.equal(JSON.parse(f.wire().at(-2)!).untrustedDocument,"actual-5");
+    assert.equal(gets.length,5);
+    const pair = (n:number) => {
+      const event=f.events[n]!;
+      return [{role:"assistant" as const,timestamp:1,content:[{type:"tool_call" as const,
+        id:event.toolCallId,name:event.toolName,arguments:{url:base}}]},
+        {role:"tool_result" as const,timestamp:2,toolName:event.toolName,toolCallId:event.toolCallId,
+          content:[{type:"text" as const,text:event.text}],details:event.details,isError:event.isError,outcome:event.outcome}];
+    };
+    validateCanonicalContext([...pair(1),...pair(2)]);
+    assert.throws(()=>validateCanonicalContext([...pair(0),...pair(2)]),/invalid_tool_output/);
+    assert.throws(()=>validateCanonicalContext([...pair(1),{role:"user",timestamp:3,content:[]},...pair(2)]),/invalid_tool_output/);
+  });
+}

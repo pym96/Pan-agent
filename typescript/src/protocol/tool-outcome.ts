@@ -69,6 +69,13 @@ export function bashResultText(stdout: string, stderr: string, status: string, c
   return [stdout, stderr, `[bash status=${status} exit_code=${code} signal=${signal ?? "none"}]`].filter(Boolean).join("\n");
 }
 
+export function pageReferenceText(requestedUrl: string, offset: number, nextOffset: number | undefined, prefix: boolean): string {
+  const action = nextOffset !== undefined ? "Use the same URL with offset " + nextOffset + " to continue."
+    : prefix ? "End of the available GitHub README prefix." : "End of document.";
+  return JSON.stringify({requestedUrl, offset, nextOffset,
+    notice:"Already read this page in this task. Use the earlier result. " + action});
+}
+
 // The original text stays in content exactly once. The typed summary is
 // derived from the declared schema, never inferred from a custom tool name.
 function outputData(kind: ToolOutputKind, result: ToolResult, args?: JsonObject): Data {
@@ -131,6 +138,22 @@ export function toolSuccess(kind: ToolOutputKind, result: ToolResult, args?: Jso
   const effect = kind === "write" || kind === "edit" ? "committed"
     : kind === "bash" || kind === "content" ? "unknown" : "none";
   return {version: 1, kind: "success", data, effect, recovery: "continue"};
+}
+
+/** Rebuild reference eligibility from paired v1 successes, including on import. */
+export function validatePageHistory(result: ToolResult, args: JsonObject, references: Map<string, string>): void {
+  const data = result.outcome?.kind === "success" ? result.outcome.data : undefined;
+  if (data?.kind !== "web_fetch" && data?.kind !== "page_reference") return;
+  const block = result.content[0];
+  const offset = args.offset ?? 0;
+  requireOutput(block?.type === "text" && typeof args.url === "string" && count(offset));
+  const url = new URL(args.url).href;
+  const key = JSON.stringify([url, offset]);
+  if (data.kind === "page_reference") requireOutput(references.get(key) === block.text);
+  else {
+    requireOutput(JSON.parse(block.text).requestedUrl === url);
+    references.set(key, pageReferenceText(url, offset, data.nextOffset, data.truncated));
+  }
 }
 
 export function validateToolOutcome(result: ToolResult, args?: JsonObject): void {

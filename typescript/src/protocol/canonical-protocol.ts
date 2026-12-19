@@ -1,4 +1,4 @@
-import { validateToolOutcome, type ToolOutcome } from "./tool-outcome.ts";
+import { validatePageHistory, validateToolOutcome, type ToolOutcome } from "./tool-outcome.ts";
 export type { ToolOutcome, ToolErrorCode, ToolOutputKind } from "./tool-outcome.ts";
 
 /** Provider-neutral JSON data admitted at the Pan semantic seam. */
@@ -297,7 +297,9 @@ function validateMessage(message: Message, args?: JsonObject): void {
 export function validateCanonicalContext(messages: readonly Message[]): void {
 	const pending = new Map<string, ToolCall>();
 	const settled = new Set<string>();
+	const references = new Map<string, string>();
 	for (const message of messages) {
+		if (message.role === "user") references.clear();
 		validateMessage(message, message.role === "tool_result" ? pending.get(message.toolCallId)?.arguments : undefined);
 		if (message.role === "assistant") {
 			for (const content of message.content) {
@@ -310,11 +312,12 @@ export function validateCanonicalContext(messages: readonly Message[]): void {
 			continue;
 		}
 		if (message.role !== "tool_result") continue;
-		const expectedName = pending.get(message.toolCallId)?.name;
-		if (expectedName === undefined) throw new CanonicalProtocolError(`orphan_tool_result:${message.toolCallId}`);
-		if (expectedName !== message.toolName) {
+		const call = pending.get(message.toolCallId);
+		if (call === undefined) throw new CanonicalProtocolError(`orphan_tool_result:${message.toolCallId}`);
+		if (call.name !== message.toolName) {
 			throw new CanonicalProtocolError(`tool_result_name_mismatch:${message.toolCallId}`);
 		}
+		validatePageHistory(message, call.arguments, references);
 		pending.delete(message.toolCallId);
 		settled.add(message.toolCallId);
 	}

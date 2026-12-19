@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { toolFailure, type ToolErrorCode } from "../protocol/tool-outcome.ts";
-import type { AgentTool } from "../protocol/agent-tool.ts";
+import { pageReferenceText, toolFailure, type ToolErrorCode } from "../protocol/tool-outcome.ts";
+import type { AgentTool, AgentToolExecutionResult } from "../protocol/agent-tool.ts";
 import { Denied, documentUrl, ProxyTransportError, UpstreamHttpError, validRepository } from "../sandbox/native/network.ts";
 import { publicReadError, repositoryOverview, type RepositoryRead } from "../runtime/repository-overview.ts";
 import { documentWindowSize, type DocumentWindow } from "../sandbox/native/document-text.ts";
@@ -31,6 +31,11 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
   // progress only. The full result already exists in the model's current context.
   type Progress = {nextOffset?: number; prefix: boolean};
   const pages = new WeakMap<AbortSignal, Map<string, Progress>>();
+  // A wrapped executor may reject, replace or corrupt a page after our read.
+  // Keep one tentative result per serial task, separate from accepted pages.
+  const pending = new WeakMap<AbortSignal, {id:string; key:string; text:string; accept:()=>void}>();
+  const pageKey = (mode:unknown, url:unknown, offset:unknown, deferred:boolean) =>
+    createHash("sha256").update(JSON.stringify([mode, url, offset, deferred])).digest("hex");
   return {
     name: "web_fetch", outputKind: "web_fetch", description,
     parameters: {
@@ -49,7 +54,17 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
         return {ok:true, value:{...args, url:documentUrl(args.url).href}};
       } catch (error) { return {ok: false, error: error instanceof Denied ? error.message : "invalid document URL"}; }
     },
-    async execute({arguments: args, signal: cancelled}) {
+    validateOutput(result, args, invocation) {
+      if (this.name !== "web_fetch") return true;
+      const staged = pending.get(invocation.signal);
+      pending.delete(invocation.signal);
+      const block = result.content[0];
+      if (!staged || staged.id !== invocation.toolCallId || block?.type !== "text" || block.text !== staged.text ||
+          staged.key !== pageKey(reader.mode(), args.url, args.offset ?? 0, true)) return false;
+      staged.accept();
+      return true;
+    },
+    async execute({arguments: args, signal: cancelled, toolCallId, deferOutput}) {
       const errorResult = (text: string, code: ToolErrorCode) =>
         ({content: [{type: "text" as const, text}], isError: true, failure: toolFailure(code)});
       let failureCode: ToolErrorCode | undefined;
@@ -58,7 +73,18 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
       const signal = AbortSignal.any([cancelled, AbortSignal.timeout(15000)]);
       const url = documentUrl(args.url);
       const offset = typeof args.offset === "number" ? args.offset : 0;
-      const key = createHash("sha256").update(JSON.stringify([mode, url.href, offset])).digest("hex");
+      const key = pageKey(mode, url.href, offset, !!deferOutput);
+      const page = (text: string, details?: AgentToolExecutionResult["details"], progress?: Progress): AgentToolExecutionResult => {
+        const accept = () => {
+          if (!progress) return;
+          const seen = pages.get(cancelled) ?? new Map<string, Progress>();
+          seen.set(key, progress);
+          pages.set(cancelled, seen);
+        };
+        if (deferOutput) pending.set(cancelled, {id:toolCallId, key, text, accept});
+        else accept(); // Direct consumers receive this exact result without a kernel.
+        return {content:[{type:"text",text}], ...(details === undefined ? {} : {details})};
+      };
       const repositoryTransport = () => reader.repositoryTransport?.() ?? (reader.githubProxy ? "github-loopback-proxy" : "native-public-get");
       const document = async (source: URL, notice?: string) => {
         const doc = await reader.document(source, signal, offset);
@@ -106,14 +132,7 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
       try {
         signal.throwIfAborted();
         const prior = pages.get(cancelled)?.get(key);
-        if (prior) {
-          const action = prior.nextOffset !== undefined ? "Use the same URL with offset " + prior.nextOffset + " to continue."
-            : prior.prefix ? "End of the available GitHub README prefix." : "End of document.";
-          return {content:[{type:"text", text:JSON.stringify({
-            requestedUrl:url.href, offset, nextOffset:prior.nextOffset,
-            notice:"Already read this page in this task. Use the earlier result. " + action,
-          })}]};
-        }
+        if (prior) return page(pageReferenceText(url.href, offset, prior.nextOffset, prior.prefix));
         // DNS may still be settling at cancellation. The transport rechecks before dialing.
         const stopped = new Promise<never>((_, reject) => {
           abort = () => reject(signal.reason);
@@ -137,10 +156,8 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
           untrustedDocument: text,
         });
         signal.throwIfAborted();
-        const seen = pages.get(cancelled) ?? new Map<string, Progress>();
-        seen.set(key, {nextOffset:result.nextOffset, prefix:!!prefix});
-        pages.set(cancelled, seen);
-        return {content: [{type: "text", text: content}], details: {source: result.source, transport: result.transport, truncated}};
+        return page(content, {source: result.source, transport: result.transport, truncated},
+          {nextOffset:result.nextOffset, prefix:!!prefix});
       } catch (error) {
         const message = cancelled.aborted ? "cancelled" : signal.aborted ? "timed out" :
           error instanceof Denied || error instanceof ProxyTransportError || error instanceof UpstreamHttpError ? error.message :

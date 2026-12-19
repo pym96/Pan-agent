@@ -314,7 +314,8 @@ export class NativeKernel implements AgentKernel {
 			if (!validation.ok) return this.errorResult(call, validation.scopeDenied ? "scope_denied" : "invalid_input", validation.error);
 			assertJsonObject(validation.value, `validated_arguments:${call.name}`);
 			if (signal.aborted) return this.errorResult(call, "cancelled");
-			const invocation = { toolCallId: call.id, arguments: validation.value, signal };
+			const invocation = { toolCallId: call.id, arguments: validation.value, signal,
+				...(tool.outputKind === "web_fetch" ? {deferOutput:true} : {}) };
 			if (tool.name === "read" && tool.unchangedMissingRead?.(invocation)) return this.errorResult(call, "repeated_missing");
 			phase = "tool_failed";
 			const executed = await tool.execute(invocation);
@@ -337,12 +338,14 @@ export class NativeKernel implements AgentKernel {
 				validateToolResult(failed);
 				return failed;
 			}
-			if (executed.failure !== undefined || (tool.validateOutput && tool.validateOutput(executed, validation.value) !== true))
-				return this.errorResult(call, "invalid_output");
+			if (executed.failure !== undefined) return this.errorResult(call, "invalid_output");
 			// Integrations can derive a different tool by spreading a built-in
 			// definition and replacing its name, validator and implementation.
 			const schema = tool.outputKind === tool.name ? tool.outputKind : "content";
-			return { ...result, outcome: toolSuccess(schema, result, validation.value) };
+			const outcome = toolSuccess(schema, result, validation.value);
+			if (tool.validateOutput && tool.validateOutput(executed, validation.value, invocation) !== true)
+				return this.errorResult(call, "invalid_output");
+			return { ...result, outcome };
 		} catch {
 			return this.errorResult(call, phase);
 		}

@@ -14,6 +14,8 @@ export interface AgentToolInvocation<TArguments extends JsonObject> {
 	readonly toolCallId: string;
 	readonly arguments: TArguments;
 	readonly signal: AbortSignal;
+	/** Native callers validate the final, possibly wrapped output before recording progress. */
+	readonly deferOutput?: boolean;
 }
 
 export interface AgentToolExecutionResult<TDetails extends JsonValue | undefined = JsonValue | undefined> {
@@ -32,7 +34,7 @@ export interface AgentTool<
 	TDetails extends JsonValue | undefined = JsonValue | undefined,
 > extends AgentToolDefinition {
 	readonly outputKind?: ToolOutputKind;
-	validateOutput?(result: AgentToolExecutionResult<TDetails>, args: TArguments): boolean;
+	validateOutput?(result: AgentToolExecutionResult<TDetails>, args: TArguments, invocation: AgentToolInvocation<TArguments>): boolean;
 	/** A read producer can recheck its own negative observation without reading contents. */
 	unchangedMissingRead?(invocation: AgentToolInvocation<TArguments>): boolean;
 	validate(argumentsValue: JsonObject): ToolValidation<TArguments>;
