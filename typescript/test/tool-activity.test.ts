@@ -246,3 +246,61 @@ test('VIEW1 effects and cause must agree with the receipt before reporting recov
   }
  }
 });
+
+test('VIEW1 a public content block cannot overrule recorded denials, mutations or process failures',()=>{
+ const effects={directories:[],fileCreated:false,contentWritten:false};
+ const success={version:1,kind:'success',data:{kind:'content'},effect:'unknown',recovery:'continue'};
+ const allowed={callId:'c',tool:'read',workspace:'/test',decision:'allow-once',runId:'r'};
+ const refused={...allowed,decision:'approval_denied'};
+ const read={authorization:allowed,effects,path:'/test/doc',bytes:1};
+ const failed={status:'failed',spawned:true,exitCode:5,signal:null,command:'cmd'};
+ const records=(toolName:string,outcome:Record<string,unknown>,details:unknown)=>{
+  const ids={runId:'r',toolCallId:'c',toolName};
+  return [{type:'run.started',runId:'r'},{type:'tool.started',...ids,arguments:{path:'doc',command:'cmd'}},
+   {type:'tool.settled',...ids,isError:outcome.kind==='failure',outcome,details,text:'x'},{type:'run.terminal',runId:'r'}];
+ };
+ for(const [name,outcome,details] of [
+  ['read',success,{authorization:refused}],
+  ['custom',success,{authorization:{...allowed,tool:'custom',reason:'settings_deny',decision:'deny'}}],
+  ['read',success,{...read,bytes:99}],
+  ['read',success,{...read,path:'/test/other'}],
+  ['read',success,{code:'file_not_found'}],
+  ['read',success,{status:'cancelled'}],
+  ['read',success,{...read,authorization:{...allowed,runId:'other'}}],
+  ['read',success,{...read,authorization:{...allowed,callId:'earlier'}}],
+  ['read',toolFailure('approval_denied'),{authorization:allowed}],
+  ['read',toolFailure('file_not_found'),{authorization:refused}],
+  ['read',toolFailure('unsupported_target'),{code:'file_not_found'}],
+  ['write',toolFailure('approval_unavailable','partial'),{effects:{...effects,fileCreated:true}}],
+  ['edit',toolFailure('approval_denied','partial'),{effects:{...effects,contentWritten:true}}],
+  ['write',success,{effects}],
+  ['write',success,{boundary:{callId:'different',runId:'r'}}],
+  ['bash',success,failed],
+  ['bash',success,{exitCode:2}],
+  ['bash',toolFailure('shell_timeout','unknown'),failed],
+  ['bash',toolFailure('shell_exit','unknown'),{...failed,command:'different'}],
+  ['bash',toolFailure('shell_failed','unknown'),{...failed,status:'timed_out'}],
+  ['mcp_report',toolFailure('mcp_unavailable','unknown'),{requestId:4}],
+  ['mcp_report',toolFailure('mcp_tool_error','unknown'),{requestId:4,code:'mcp_rpc_error'}],
+  ['mcp_report',success,{requestId:4,code:'mcp_call_uncertain'}],
+ ] as const){
+  const rows=records(name,outcome,details);
+  const replay=ToolActivity.replay(rows,'r');
+  const p=createCompactPresentation(),copy:string[]=[];
+  p.replay(rows,'r');p.details(line=>copy.push(line));
+  assert.equal(replay.outcomes,outcome.kind==='failure'?'0 succeeded · 1 failed':'0 succeeded · 0 failed · 1 unverified',JSON.stringify(rows));
+  for(const lines of [replay.lines,replay.copyLines,copy]){
+   assert.match(lines.join('\n'),/effect=unknown/);
+   assert.doesNotMatch(lines.join('\n'),/Returned|Tool result: success|recovery=|Full tool result/);
+  }
+ }
+ for(const [name,outcome,details] of [
+  ['mcp_report',toolFailure('mcp_call_uncertain','unknown'),{requestId:5,code:'mcp_call_uncertain'}],
+  ['mcp_report',success,{requestId:5}],
+  ['read',success,undefined],
+  ['read',success,read],
+  ['read',success,{code:0,stdout:'x',stderr:'',sandbox:{}}],
+  ['custom',success,{code:'permission_denied',status:'failed'}],
+  ['bash',toolFailure('shell_timeout','unknown'),{...failed,status:'timed_out'}],
+ ] as const)assert.doesNotMatch(ToolActivity.replay(records(name,outcome,details),'r').settledSummary,/Diagnostic unavailable/);
+});

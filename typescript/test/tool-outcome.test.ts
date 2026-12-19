@@ -8,6 +8,8 @@ import {
   GeneralAgentSession, RunArchiveStore, PanKimiModelAdapter, PanDeepSeekModelAdapter,
   type AgentTool, type JsonObject, type SessionObservation, type ToolResultMessage,
 } from "../src/index.ts";
+import {ToolActivity} from "../src/tui/tool-activity.ts";
+import {toolFailure} from "../src/protocol/tool-outcome.ts";
 import {ManualFallback} from "../src/sandbox/fallback.ts";
 import {validateCanonicalContext,validateToolResult} from "../src/protocol/canonical-protocol.ts";
 import {createPanTrustedLocalTools} from "../src/tools/pan-trusted-local-tools.ts";
@@ -350,3 +352,31 @@ for (const provider of ["kimi","deepseek"] as const) {
     assert.throws(()=>validateCanonicalContext([...pair(1),{role:"user",timestamp:3,content:[]},...pair(2)]),/invalid_tool_output/);
   });
 }
+
+test("VIEW1 genuine denial, read, process and mutation receipts survive replay but conflicting outcomes do not",async t=>{
+  const f=await fixture(t,"kimi",[[file(".env"),file("missing"),file("doc"),["bash",{command:"exit 5"}],
+    ["write",{path:"doc",content:"updated"}],["bash",{command:"denied"}]],[]]);
+  await writeFile(join(f.work,"doc"),"x");
+  const run=await f.start(createPanTrustedLocalTools(f.work).tools).runTask("Observe local results");
+  const raw=await f.store.readArchive(run.runId);
+  const original=ToolActivity.replay(raw,run.runId);
+  assert.equal(original.outcomes,"2 succeeded · 4 failed");
+  for(const [i,code] of ["approval_denied","file_not_found","Returned","shell_exit","Returned","permission_denied"].entries())
+    assert.match(original.lines[i]!,new RegExp(code));
+  const changed=(i:number,fields:object)=>{
+    const rows=structuredClone(raw);
+    Object.assign(rows.filter(row=>row.type==="tool.settled")[i]!,fields);
+    return ToolActivity.replay(rows,run.runId);
+  };
+  assert.match(changed(0,{outcome:toolFailure("file_not_found")}).lines[0]!,/Diagnostic unavailable/);
+  assert.match(changed(1,{outcome:toolFailure("approval_denied")}).lines[1]!,/Diagnostic unavailable/);
+  assert.match(changed(3,{outcome:toolFailure("shell_timeout","unknown")}).lines[3]!,/Diagnostic unavailable/);
+  for(const i of [2,4]){
+    const receipt=raw.filter(row=>row.type==="tool.settled")[i]!.details as JsonObject;
+    for(const contradiction of [{decision:"approval_denied"},{tool:"edit"},{callId:"other"},{runId:"other"}]){
+      const details={...receipt,authorization:{...receipt.authorization as JsonObject,...contradiction}};
+      assert.match(changed(i,{details}).lines[i]!,/Unverified/);
+    }
+  }
+  assert.deepEqual(await f.store.readArchive(run.runId),raw);
+});

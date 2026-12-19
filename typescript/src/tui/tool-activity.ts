@@ -1,8 +1,8 @@
-import { basename } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { decodeAttachedTask } from '../input/task-envelope.ts';
 import type { JsonObject, ToolOutcome, ToolResult } from '../protocol/canonical-protocol.ts';
 import { documentUrl } from '../sandbox/native/network.ts';
-import { validatePageHistory, validateToolOutcome } from '../protocol/tool-outcome.ts';
+import { toolSuccess, validatePageHistory, validateToolOutcome } from '../protocol/tool-outcome.ts';
 import { repositoryQuestion } from '../runtime/repository-overview.ts';
 import { terminalText } from './daily-editor.ts';
 
@@ -17,44 +17,127 @@ function object(value: unknown): value is JsonObject {
  return !!value && typeof value==='object' && !Array.isArray(value);
 }
 
-// A known code alone is insufficient. For example, a web failure cannot
-// explain a local read. Generic validation and policy failures span tools.
-function compatible({name,id}: Call, failure: Failure, details: ToolResult['details']): boolean {
- const {code,category,effect}=failure;
- const file=['read','write','edit'].includes(name);
+const nativeNames = ['read','write','edit','bash','web_fetch','mcp_report','retrieve'];
+const approved = ['allow-once','automatic','session-auto-new-document','trust-shell','session-trust','session-task','session-npm-test'];
+
+function validCause(name: string, {code,category,effect}: Failure): boolean {
  const mutating=name==='write'||name==='edit';
- if(effect==='partial' && !mutating)return false;
- if(details!==undefined){
-  if(!object(details)||details.status==='completed')return false;
-  const audit=details.authorization;
-  if(audit!==undefined && (!object(audit)||audit.callId!==id||audit.tool!==name))return false;
-  const effects=details.effects;
-  if(effects!==undefined){
-   if(!file||!object(effects)
-    ||!Array.isArray(effects.directories)||!effects.directories.every(p=>typeof p==='string')
-    ||typeof effects.fileCreated!=='boolean'||typeof effects.contentWritten!=='boolean')return false;
-   const changed=effects.directories.length>0||effects.fileCreated||effects.contentWritten;
-   if(changed!==(effect==='partial'))return false;
-  }
-  if(details.spawned!==undefined && (name!=='bash'||typeof details.spawned!=='boolean'))return false;
-  if(name==='bash'){
-   const executed=details.spawned===true || details.exitCode!=null || details.signal!=null;
-   if(executed && (effect!=='unknown'||code.startsWith('approval_')||code==='permission_denied'||code==='invalid_input'))return false;
-   if(code==='shell_exit' && (details.spawned===false || details.signal!=null ||
-    details.status!==undefined && details.status!=='failed' ||
-    details.exitCode!==undefined && (typeof details.exitCode!=='number'||!Number.isInteger(details.exitCode)||details.exitCode<=0||details.exitCode>255)))return false;
-  }
-  if(name==='mcp_report' && details.requestId!==undefined && effect!=='unknown')return false;
- }
+ if(effect==='partial' && (!mutating || !['approval_invalidated','file_error','tool_failed'].includes(code)))return false;
  if(code.startsWith('shell_'))return name==='bash' && effect==='unknown';
- if(code.startsWith('mcp_'))return name==='mcp_report' && (code!=='mcp_call_uncertain'||effect==='unknown');
+ if(code.startsWith('mcp_')){
+  if(name!=='mcp_report')return false;
+  if(code==='mcp_unavailable')return effect==='none';
+  return code==='mcp_rpc_error'||effect==='unknown';
+ }
  if(category==='upstream'||category==='transport'||code==='destination_denied'||code==='document_denied')return name==='web_fetch';
  if(code==='invalid_output' && (mutating||name==='bash'))return effect==='unknown';
  if(code==='edit_conflict')return name==='edit' && effect==='none';
  if(code==='repeated_missing')return name==='read';
- if(code==='file_error'||code==='file_not_found'||code==='unsupported_target')return file;
+ if(code==='file_error'||code==='file_not_found'||code==='unsupported_target')return name==='read'||mutating;
  if(code==='scope_denied')return name==='read'||name==='web_fetch';
  if(code.startsWith('approval_'))return name!=='web_fetch';
+ return true;
+}
+
+function consistentAuthorization(call: Call, runId: unknown, audit: JsonObject, failure?: Failure): boolean {
+ const code=failure?.code;
+ if(audit.callId!==call.id||audit.tool!==call.name||audit.runId!==undefined&&audit.runId!==runId)return false;
+ const decision=audit.decision;
+ if(audit.reason==='settings_deny'||decision==='deny')
+  return (decision===undefined||decision==='deny') && code==='permission_denied' && failure?.effect==='none';
+ if(decision===undefined)return true; // Some earlier receipts predate the decision field.
+ if(typeof decision!=='string')return false;
+ if(!approved.includes(decision))return decision===code && decision.startsWith('approval_') && failure?.effect==='none';
+ if(decision==='session-auto-new-document' && call.name!=='write')return false;
+ if(['trust-shell','session-trust','session-task','session-npm-test'].includes(decision) && call.name!=='bash')return false;
+ // Rechecks may invalidate a grant after a partial operation, but the
+ // operator cannot both approve and decline the same invocation.
+ return code!=='approval_denied' && code!=='approval_unavailable' && code!=='permission_denied';
+}
+
+function shellReceipt(call: Call, d: JsonObject, failure?: Failure): boolean {
+ const {command,spawned,exitCode,signal,status}=d;
+ if(d.effects!==undefined||command!==undefined && command!==call.args?.command)return false;
+ if(spawned!==undefined && typeof spawned!=='boolean')return false;
+ if(exitCode!=null && (typeof exitCode!=='number'||!Number.isInteger(exitCode)||exitCode<0||exitCode>255))return false;
+ if(signal!=null && (typeof signal!=='string'||exitCode!=null))return false;
+ if(!failure)return spawned!==false && signal==null && (exitCode===undefined||exitCode===0) &&
+   (status===undefined||status==='completed');
+ const code=failure.code;
+ const executed=spawned===true || exitCode!=null || signal!=null;
+ if(executed && (spawned===false||failure.effect!=='unknown'||!(code.startsWith('shell_')||code==='cancelled')))return false;
+ if(code==='shell_exit' && (spawned===false||signal!=null||exitCode===null||exitCode===0))return false;
+ switch(status){
+  case undefined: return true;
+  case 'failed': return code===(exitCode!=null?'shell_exit':'shell_failed') && spawned!==false;
+  case 'timed_out': return code==='shell_timeout' && spawned!==false;
+  case 'cancelled': return code==='cancelled'||spawned===false && code==='shell_failed';
+  case 'spawn_failed': return code==='shell_failed' && exitCode==null;
+  default: return false;
+ }
+}
+
+// Cross-check every native receipt, including a generic content success.
+// A custom tool owns its own detail schema. Never infer a cause from text.
+function consistent(call: Call, runId: unknown, result: ToolResult): boolean {
+ const {name}=call, {outcome,details:d}=result;
+ const failure=outcome?.kind==='failure'?outcome:undefined;
+ if(failure && !validCause(name,failure))return false;
+ if(d===undefined||!outcome&&result.isError)return true;
+ const native=nativeNames.includes(name);
+ if(!object(d))return !native||!outcome;
+ const code=failure?.code;
+ const audit=d.authorization;
+ // Session policy can deny even a custom tool. Its other fields are opaque.
+ if(!native && !(object(audit)&&audit.reason==='settings_deny'))return true;
+ if(audit!==undefined){
+  if(!object(audit)||!consistentAuthorization(call,runId,audit,failure))return false;
+  if(typeof audit.workspace==='string'){
+   if(d.cwd!==undefined && d.cwd!==audit.workspace)return false;
+   if(d.path!==undefined && typeof call.args?.path==='string' && d.path!==resolve(audit.workspace,call.args.path))return false;
+  }
+ }
+ if(d.runId!==undefined&&d.runId!==runId || d.callId!==undefined&&d.callId!==call.id || d.toolCallId!==undefined&&d.toolCallId!==call.id)return false;
+ if(d.boundary!==undefined && (!object(d.boundary)||d.boundary.callId!==call.id||
+   d.boundary.runId!==undefined&&d.boundary.runId!==runId))return false;
+
+ if(d.code!==undefined){
+  // Docker records a numeric exit status. Other built-in receipts use
+  // a failure code, sometimes a more specific policy reason.
+  if(typeof d.code==='number'){
+   if(!Number.isSafeInteger(d.code)||(d.code!==0)!==result.isError)return false;
+  }else{
+   if(typeof d.code!=='string'||!code)return false;
+   const policy=d.code.startsWith('native_sandbox_')||d.code.startsWith('fallback_')||d.code==='mcp_disabled_in_host_fallback';
+   if(d.code!==code && !(policy&&code==='permission_denied') &&
+    !(code==='tool_failed'&&(name==='retrieve'||d.code.startsWith('fallback_'))) &&
+    !(code==='mcp_call_uncertain'&&d.code==='approval_invalidated'))return false;
+  }
+ }
+
+ // Generic content cannot bypass a present native success receipt. A
+ // custom result without such a receipt is still just a content result.
+ if(outcome?.kind==='success' && outcome.data.kind==='content'){
+  if((name==='read'||name==='write'||name==='edit') && d.effects!==undefined)toolSuccess(name,result,call.args);
+  if(name==='bash' && d.spawned!==undefined)toolSuccess(name,result,call.args);
+ }
+ if(name==='bash')return shellReceipt(call,d,failure);
+ if(d.spawned!==undefined||d.exitCode!==undefined||d.signal!==undefined)return false;
+ if(d.status!==undefined && (failure?d.status!=='failed'&&d.status!=='cancelled':d.status!=='completed'))return false;
+ if(name==='mcp_report' && d.requestId!==undefined){
+  if(typeof d.requestId!=='number'||!Number.isSafeInteger(d.requestId)||d.requestId<1)return false;
+  if(failure && (failure.effect!=='unknown'||!failure.code.startsWith('mcp_')))return false;
+ }
+ if(d.effects!==undefined){
+  const e=d.effects;
+  if(!['read','write','edit'].includes(name)||!object(e)
+   ||!Array.isArray(e.directories)||!e.directories.every(p=>typeof p==='string')
+   ||typeof e.fileCreated!=='boolean'||typeof e.contentWritten!=='boolean')return false;
+  const changed=e.directories.length>0||e.fileCreated||e.contentWritten;
+  if(changed && name==='read')return false;
+  if(failure)return changed===(failure.effect==='partial');
+  if(name!=='read' && !e.contentWritten)return false;
+ }
  return true;
 }
 
@@ -62,19 +145,19 @@ function compatible({name,id}: Call, failure: Failure, details: ToolResult['deta
 // and success receipt before using it. No error text participates in recovery.
 function inspect(call: Call, event: Record<string,unknown>, pages: Map<string,string>): void {
  const text = typeof event.text === 'string' ? event.text : undefined;
- if(event.outcome !== undefined){
+ if(event.outcome!==undefined || event.details!==undefined){
   try {
-   const outcome = event.outcome as ToolOutcome;
-   if(outcome.kind === 'success' && text === undefined)throw Error();
+   const outcome = event.outcome as ToolOutcome|undefined;
+   if(outcome?.kind === 'success' && text === undefined)throw Error();
    const result:ToolResult = {toolName:call.name,toolCallId:call.id,isError:event.isError===true,
     content:[{type:'text',text:text??''}],details:event.details as ToolResult['details'],outcome};
    validateToolOutcome(result,call.args);
-   if(event.pageOffset!==undefined && (outcome.kind!=='success'||outcome.data.kind!=='web_fetch'))throw Error();
-   if(outcome.kind==='failure'&&!compatible(call,outcome,result.details))throw Error();
-   if(outcome.kind==='success' && outcome.data.kind==='read' && text?.trim() && typeof call.args?.path==='string'){
+   if(event.pageOffset!==undefined && (outcome?.kind!=='success'||outcome.data.kind!=='web_fetch'))throw Error();
+   if(!consistent(call,event.runId,result))throw Error();
+   if(outcome?.kind==='success' && outcome.data.kind==='read' && text?.trim() && typeof call.args?.path==='string'){
     call.localTextFrom=call.args.path.replace(/^\.\//,'');
    }
-   if(outcome.kind==='success' && (outcome.data.kind==='web_fetch'||outcome.data.kind==='page_reference')){
+   if(outcome?.kind==='success' && (outcome.data.kind==='web_fetch'||outcome.data.kind==='page_reference')){
     const page=JSON.parse(text!);
     const url=documentUrl(page.requestedUrl).href;
     const requested=call.args?.url;
@@ -240,7 +323,7 @@ export class ToolActivity {
    const o=call.outcome;
    if(call.malformed)return `${i+1}. Diagnostic unavailable · effect=unknown · Verify effects before retrying. · ${call.status}`;
    if(o?.kind==='failure'){
-    const name=['read','write','edit','web_fetch','bash','mcp_report','retrieve'].includes(call.name)?call.name:'tool';
+    const name=nativeNames.includes(call.name)?call.name:'tool';
     return `${i+1}. ${name} · ${o.code} · recovery=${o.recovery} · effect=${o.effect} · Error`;
    }
    return `${i+1}. ${terminalText(call.name)} · ${call.label} · ${call.status}`;
