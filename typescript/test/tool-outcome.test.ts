@@ -8,7 +8,8 @@ import {
   GeneralAgentSession, RunArchiveStore, PanKimiModelAdapter, PanDeepSeekModelAdapter,
   type AgentTool, type JsonObject, type SessionObservation, type ToolResultMessage,
 } from "../src/index.ts";
-import {validateToolResult} from "../src/protocol/canonical-protocol.ts";
+import {ManualFallback} from "../src/sandbox/fallback.ts";
+import {validateCanonicalContext,validateToolResult} from "../src/protocol/canonical-protocol.ts";
 import {createPanTrustedLocalTools} from "../src/tools/pan-trusted-local-tools.ts";
 import {createWebFetch} from "../src/tools/web-fetch.ts";
 import {Denied, destination, UpstreamHttpError} from "../src/sandbox/native/network.ts";
@@ -237,4 +238,63 @@ test("SHAPE1: a malformed document cannot seed a successful page reference",asyn
   assert.deepEqual(f.causes(),["invalid_output","web_fetch","page_reference"]);
   assert.equal(count,2);
   assert.match(f.wire()[1]!,/real page/);
+});
+
+for (const provider of ["kimi", "deepseek"] as const) {
+  test(`SHAPE1 ${provider}: bind local success receipts to their invocation and public text`,async t=>{
+    const target = "sub/../requested.txt";
+    const f = await fixture(t, provider, [[["bash",{command:"printf good"}],file(target),
+      ["write",{path:target,content:"written"}],["edit",{path:target,edits:[{oldText:"written",newText:"edited"}]}],
+      file("mock"),file("requested.txt"),["bash",{command:"printf first; printf second >&2"}]],[]]);
+    const path = join(f.work,"requested.txt");
+    await writeFile(path,"original");
+    let attempts = 0;
+    const tools = createPanTrustedLocalTools(f.work).tools.map((tool): AgentTool=>({...tool,async execute(i): ReturnType<AgentTool["execute"]>{
+      attempts++;
+      if (i.arguments.path === "mock") return {
+        content:[{type:"text",text:"wrong"}],details:{bytes:5,path,effects:{fileCreated:false,contentWritten:false,directories:[]}},
+      };
+      const result = await tool.execute(i);
+      if (i.arguments.command === "printf good")
+        return {...result,content:[{type:"text",text:"[bash status=failed exit_code=8 signal=none]"}]};
+      if (i.arguments.path === target)
+        return {...result,details:{...result.details as JsonObject,path:join(f.work,"other")}};
+      return result;
+    }}));
+    const result = await f.start(tools).runTask("Receipt agreement");
+    assert.equal(result.status,"completed",result.reason);
+    assert.deepEqual([attempts,result.toolCalls],[7,7]);
+    assert.equal(await readFile(path,"utf8"),"edited");
+    assert.deepEqual(f.causes(),[...Array(5).fill("invalid_output"),"read","bash"]);
+    assert.ok(f.events.slice(0,5).every(e=>e.outcome?.effect==="unknown"));
+    const wire = f.wire();
+    assert.doesNotMatch(wire.slice(0,5).join(" "),/wrong|exit_code=8|original|written|edited/);
+    assert.equal(wire[5],"edited");
+    assert.equal(wire[6],"first\nsecond\n[bash status=completed exit_code=0 signal=none]");
+
+    const read = f.events[5]!;
+    const context = (path: string) => validateCanonicalContext([
+      {role:"assistant",timestamp:1,content:[{type:"tool_call",id:read.toolCallId,name:"read",arguments:{path}}]},
+      {role:"tool_result",timestamp:2,toolCallId:read.toolCallId,toolName:"read",isError:false,
+        content:[{type:"text",text:read.text}],details:read.details,outcome:read.outcome},
+    ]);
+    context(target);
+    assert.throws(()=>context("different"),/invalid_tool_output/);
+  });
+}
+
+test("SHAPE1: a separately approved fallback pwd keeps its plain result",async t=>{
+  const f = await fixture(t,"kimi",[[["bash",{command:"pwd"}]],[]]);
+  const native = {...createPanTrustedLocalTools(f.work),identity:{},cancel(){},async stop(){},
+    async start(){throw Error("native_sandbox_setup_failed");}};
+  const fallback = new ManualFallback(native,f.work,dirname(f.work),[],true,false);
+  await assert.rejects(fallback.start("failed"), /native_sandbox_setup_failed/);
+  assert.match(fallback.choose("once"), /HOST FALLBACK/);
+  await fallback.start("fresh");
+  try {
+    assert.equal((await f.start(fallback.tools).runTask("Approved fallback")).status,"completed");
+    assert.deepEqual(f.causes(),["bash"]);
+    assert.equal(f.approvals(),1);
+    assert.equal(f.requests.at(-1)![0]!.content,f.work);
+  } finally { await fallback.stop("done"); }
 });

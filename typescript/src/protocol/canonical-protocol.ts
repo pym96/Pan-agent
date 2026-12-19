@@ -248,7 +248,7 @@ export function validateToolCall(call: ToolCall): void {
 	assertJsonObject(call.arguments);
 }
 
-export function validateToolResult(result: ToolResult): void {
+export function validateToolResult(result: ToolResult, args?: JsonObject): void {
 	assertNonEmpty(result.toolCallId, "tool_result_call_id_empty");
 	assertNonEmpty(result.toolName, "tool_result_name_empty");
 	if (typeof result.isError !== "boolean") throw new CanonicalProtocolError("tool_result_error_flag_invalid");
@@ -259,7 +259,7 @@ export function validateToolResult(result: ToolResult): void {
 		else throw new CanonicalProtocolError("tool_result_content_invalid");
 	}
 	if (result.details !== undefined) assertJsonValue(result.details, "tool_result.details");
-	validateToolOutcome(result);
+	validateToolOutcome(result, args);
 }
 
 function validateAssistantMessage(message: AssistantMessage): void {
@@ -271,7 +271,7 @@ function validateAssistantMessage(message: AssistantMessage): void {
 	}
 }
 
-function validateMessage(message: Message): void {
+function validateMessage(message: Message, args?: JsonObject): void {
 	if (!Number.isFinite(message.timestamp)) throw new CanonicalProtocolError("message_timestamp_invalid");
 	if (message.role === "user") {
 		if (!Array.isArray(message.content)) throw new CanonicalProtocolError("user_content_invalid");
@@ -287,7 +287,7 @@ function validateMessage(message: Message): void {
 		return;
 	}
 	if (message.role === "tool_result") {
-		validateToolResult(message);
+		validateToolResult(message, args);
 		return;
 	}
 	throw new CanonicalProtocolError("message_role_invalid");
@@ -295,22 +295,22 @@ function validateMessage(message: Message): void {
 
 /** Validate an exchange-ready Context: every ToolCall is unique and settled exactly once. */
 export function validateCanonicalContext(messages: readonly Message[]): void {
-	const pending = new Map<string, string>();
+	const pending = new Map<string, ToolCall>();
 	const settled = new Set<string>();
 	for (const message of messages) {
-		validateMessage(message);
+		validateMessage(message, message.role === "tool_result" ? pending.get(message.toolCallId)?.arguments : undefined);
 		if (message.role === "assistant") {
 			for (const content of message.content) {
 				if (content.type !== "tool_call") continue;
 				if (pending.has(content.id) || settled.has(content.id)) {
 					throw new CanonicalProtocolError(`duplicate_tool_call_id:${content.id}`);
 				}
-				pending.set(content.id, content.name);
+				pending.set(content.id, content);
 			}
 			continue;
 		}
 		if (message.role !== "tool_result") continue;
-		const expectedName = pending.get(message.toolCallId);
+		const expectedName = pending.get(message.toolCallId)?.name;
 		if (expectedName === undefined) throw new CanonicalProtocolError(`orphan_tool_result:${message.toolCallId}`);
 		if (expectedName !== message.toolName) {
 			throw new CanonicalProtocolError(`tool_result_name_mismatch:${message.toolCallId}`);

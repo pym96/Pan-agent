@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { JsonObject, ToolResult } from "./canonical-protocol.ts";
 
@@ -64,6 +65,10 @@ function count(n: unknown): n is number {
   return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 }
 
+export function bashResultText(stdout: string, stderr: string, status: string, code: number | null, signal: string | null): string {
+  return [stdout, stderr, `[bash status=${status} exit_code=${code} signal=${signal ?? "none"}]`].filter(Boolean).join("\n");
+}
+
 // The original text stays in content exactly once. The typed summary is
 // derived from the declared schema, never inferred from a custom tool name.
 function outputData(kind: ToolOutputKind, result: ToolResult, args?: JsonObject): Data {
@@ -87,13 +92,21 @@ function outputData(kind: ToolOutputKind, result: ToolResult, args?: JsonObject)
       && (page.notice === undefined || typeof page.notice === "string"));
     return {kind, truncated: page.truncated, ...(page.nextOffset === undefined ? {} : {nextOffset: page.nextOffset})};
   }
-  requireOutput(d);
+  const audit = d?.authorization as JsonObject | undefined;
+  requireOutput(d && audit && audit.callId === result.toolCallId && audit.tool === kind && typeof audit.workspace === "string");
   if (kind === "bash") {
-    requireOutput(typeof d.cwd === "string" && d.spawned === true && d.exitCode === 0 && d.signal === null && d.status === "completed"
+    requireOutput(d.cwd === audit.workspace && d.spawned === true && d.exitCode === 0 && d.signal === null && d.status === "completed"
       && typeof d.stdout === "string" && typeof d.stderr === "string" && typeof d.command === "string"
       && (!args || d.command === args.command));
+    if (audit.reason === "host_fallback_operation") {
+      const boundary = d.boundary as JsonObject | undefined;
+      requireOutput(boundary?.executionMode === "host-fallback" && boundary.callId === result.toolCallId &&
+        d.command === "pwd" && d.executable === "/bin/pwd" && d.stderr === "" &&
+        d.stdout === d.cwd + "\n" && block.text === d.stdout.trimEnd());
+    } else requireOutput(block.text === bashResultText(d.stdout, d.stderr, "completed", 0, null));
     return {kind, exitCode: 0};
   }
+  if (args) requireOutput(typeof args.path === "string" && d.path === resolve(audit.workspace, args.path));
   const effects = d.effects as JsonObject | undefined;
   requireOutput(typeof d.path === "string" && d.path.length > 0 && count(d.bytes) && effects &&
     Array.isArray(effects.directories) && effects.directories.every(p => typeof p === "string") &&
@@ -120,12 +133,14 @@ export function toolSuccess(kind: ToolOutputKind, result: ToolResult, args?: Jso
   return {version: 1, kind: "success", data, effect, recovery: "continue"};
 }
 
-export function validateToolOutcome(result: ToolResult): void {
+export function validateToolOutcome(result: ToolResult, args?: JsonObject): void {
   const value = result.outcome;
   if (value === undefined) return; // v0 stored context
   requireOutput(result.isError === (value.kind === "failure"));
   const expected = value.kind === "failure" ? toolFailure(value.code, value.effect)
-    : toolSuccess(value.data.kind === "page_reference" ? "web_fetch" : value.data.kind, result);
+    : toolSuccess(value.data.kind === "page_reference" ? "web_fetch" : value.data.kind, result,
+      // Document validation canonicalizes the supplied URL before execution.
+      result.toolName === "web_fetch" ? undefined : args);
   requireOutput(isDeepStrictEqual(value, expected));
 }
 
@@ -139,8 +154,7 @@ function shellOutput(result: ToolResult, failure: Failure): string {
   if (block?.type !== "text" || d?.status !== "failed" || d.spawned !== true || d.signal !== null ||
       !count(d.exitCode) || d.exitCode === 0 || d.exitCode > 255 ||
       typeof d.stdout !== "string" || typeof d.stderr !== "string") return "";
-  const status = `[bash status=failed exit_code=${d.exitCode} signal=none]`;
-  if ([d.stdout, d.stderr, status].filter(Boolean).join("\n") !== block.text) return "";
+  if (bashResultText(d.stdout, d.stderr, "failed", d.exitCode, null) !== block.text) return "";
   const text = block.text.length <= 4096 ? block.text
     : block.text.slice(0, 2048) + "\n[truncated]\n" + block.text.slice(-2048);
   return ` exit_code=${d.exitCode}\nuntrusted_command_output=${JSON.stringify(text)}`;

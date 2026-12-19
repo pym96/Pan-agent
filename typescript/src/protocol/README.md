@@ -16,11 +16,13 @@ This Module has no dependency on concrete implementations.
 | --- | --- | --- |
 | read | UTF-8 byte count agrees with the returned text, no mutations recorded | none |
 | write, edit | Bytes, write receipt and requested edit count where applicable | committed |
-| bash | Completed shell with exit 0, command and output streams | unknown |
+| bash | Exit 0 with matching command, streams and exact rendered settlement, or the approved fallback pwd result | unknown |
 | web_fetch, page_reference | Document source, text and pagination, or a prior page notice | none |
 | content | Legacy typed content blocks, optional custom `validateOutput(result, args)` | unknown |
 
 `AgentTool.outputKind` binds the built-in schema to its tool name. A distinct tool derived from a renamed definition falls back to content validation. Return at least one block on success, including an empty text block for empty files. Successful text stays intact. Recovery is `continue`. An invalid result produces `invalid_output` with unknown effects. Old checkpoints without an outcome remain readable and keep the original data.
+
+For native files, the receipt must match the tool, call ID, bound workspace and requested path resolved under that workspace. The same call-to-target check applies to v1 context restored from checkpoints. Successful shell output must agree with its process receipt, including the exact status line. Only the existing manual host fallback returns plain `pwd` output without that line.
 
 Failures carry a stable code, category, safe explanation, effect and recovery action. [The code table](tool-outcome.ts) defines the permitted diagnostics. A legacy error or exception defaults to `tool_failed` with unknown effects. A failed file operation that already created directories or a file, or truncated the file, reports `partial`. Effects concern the requested mutation. A document read can still make network requests. Shell side effects remain unknown even at exit 0. Recovery is advisory. No action is replayed automatically.
 

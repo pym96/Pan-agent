@@ -1,4 +1,4 @@
-import { toolFailure } from "../protocol/tool-outcome.ts";
+import { bashResultText, toolFailure } from "../protocol/tool-outcome.ts";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync } from 'node:fs';
@@ -405,11 +405,7 @@ export async function executeBash(
 		status,
 		spawned: true,
 	};
-	const text = [
-		stdout,
-		stderr,
-		`[bash status=${status} exit_code=${settlement.code === null ? "null" : settlement.code} signal=${settlement.signal ?? "none"}]`,
-	].filter((part) => part.length > 0).join("\n");
+	const text = bashResultText(stdout, stderr, status, settlement.code, settlement.signal);
 	return {
 		content: [{ type: "text", text }],
 		isError: status !== "completed",
@@ -434,6 +430,11 @@ export function createPanTrustedLocalTools(
 	// untrusted text, arbitrary details, approvals or checkpoint annotations.
 	const misses = new WeakMap<AbortSignal, Map<string, AuthorizedFile>>();
 	const enforce = (tool: AgentTool): AgentTool => ({ ...tool,
+		validateOutput(result) {
+			// Bind the receipt to the actual workspace, independently of its path claim.
+			const audit = (result.details as JsonObject | undefined)?.authorization as JsonObject | undefined;
+			return this.name !== tool.name || audit?.workspace === resolvedWorkspace;
+		},
 		unchangedMissingRead({arguments: args, signal}) {
 			if (tool.name !== "read" || boundary) return false;
 			const path = toolPath(resolvedWorkspace, String(args.path));
