@@ -14,7 +14,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 import { readDocumentWindow, type DocumentWindow } from "./document-text.ts";
-import type { LoopbackProxy, SystemProxy } from "./system-proxy.ts";
+import { discoverSystemProxy, macTunnelRoute, type LoopbackProxy, type SystemProxy } from "./system-proxy.ts";
 
 const run = promisify(execFile);
 export async function checkGateway(executable: string, prefix: string[], cwd: string, env: NodeJS.ProcessEnv) {
@@ -32,7 +32,7 @@ export async function checkGateway(executable: string, prefix: string[], cwd: st
 export class Denied extends Error {}
 export class DocumentDenied extends Denied {}
 export class SyntheticDnsDenied extends Denied {
-  constructor() { super("Synthetic DNS destination denied. Check DNS or supply the document."); }
+  constructor() { super("Synthetic DNS destination denied. Check DNS, the macOS VPN route or trusted proxy, or supply the document."); }
 }
 
 // Never retain the raw header. Invalid or excessively long delays prohibit
@@ -189,10 +189,12 @@ async function getOne(url: URL, tcp: Socket, signal: AbortSignal, options: Respo
   try {
     signal.throwIfAborted();
     if (url.protocol === "https:") {
-      stream = tls.connect({socket: tcp, minVersion: "TLSv1.2", rejectUnauthorized: true,
+      const secure = tls.connect({socket: tcp, minVersion: "TLSv1.2", rejectUnauthorized: true,
         ca: tls.rootCertificates as string[], servername: isIP(name) ? undefined : name,
         checkServerIdentity: (_host, cert) => tls.checkServerIdentity(name, cert)});
-      await once(stream, "secureConnect", {signal});
+      stream = secure;
+      await once(secure, "secureConnect", {signal});
+      if (!secure.authorized) throw Error("unauthorized TLS peer");
     }
     const agent = new http.Agent({keepAlive: false});
     agent.createConnection = () => stream;
@@ -334,6 +336,24 @@ function syntheticOnly(name: string, addresses: readonly string[]): boolean {
     addresses.every(ip => isIP(ip) === 4 && synthetic.check(ip, "ipv4"));
 }
 
+// Only the public reader can take this path. Keep the generic destination
+// policy (including the shell broker) independent of synthetic addressing.
+export function githubVpnOrigin(url: URL): boolean {
+  return ["https://github.com", "https://api.github.com", "https://raw.githubusercontent.com"].includes(url.origin);
+}
+
+async function githubTunnel(ip: string, signal: AbortSignal, observe?: ObserveRead) {
+  if (!await macTunnelRoute(ip, signal)) throw new SyntheticDnsDenied();
+  observe?.("check");
+  signal.throwIfAborted();
+  const tcp = connect({host:ip, port:443, family:4, signal});
+  try {
+    await once(tcp, "connect", {signal});
+    if (tcp.remoteAddress !== ip || tcp.remotePort !== 443) throw new Denied("unexpected connection peer");
+    return {tcp, transport:"macos-vpn"};
+  } catch (error) { tcp.destroy(); throw error; }
+}
+
 async function documentSocket(url: URL, signal: AbortSignal, resolve: ResolveAddresses, options: DocumentProxy, fixedOrigin?: string) {
   signal.throwIfAborted();
   options.observe?.("check");
@@ -344,6 +364,17 @@ async function documentSocket(url: URL, signal: AbortSignal, resolve: ResolveAdd
   const proxy = explicit ? {host: "127.0.0.1" as const, port: githubPort} :
     url.protocol === "https:" && !system?.bypass(name) ? system?.endpoint : undefined;
   if (!proxy) {
+    if (system?.proxiesDisabled && !system.endpoint && !system.limitation && githubPort === undefined &&
+        githubVpnOrigin(url) && !system.bypass(name)) {
+      const answers = await resolve(name);
+      options.observe?.("check");
+      if (syntheticOnly(name, answers)) {
+        if (answers.some(ip => system.bypass(ip))) throw new SyntheticDnsDenied();
+        return githubTunnel(answers[0]!, signal, options.observe);
+      }
+      // Reuse this snapshot for the usual public-address policy.
+      resolve = async () => answers;
+    }
     const direct: ResolveAddresses = async host => {
       const answers = await resolve(host);
       options.observe?.("check");
@@ -384,7 +415,10 @@ export async function fetchPublicDocument(url: URL, signal: AbortSignal, resolve
   for (let hop = 0; hop <= 5; hop++) {
     target = documentUrl(target.href);
     signal.throwIfAborted();
-    if (hop > 0) options.observe?.("target", target);
+    if (hop > 0) {
+      options.observe?.("target", target);
+      if (options.system?.proxiesDisabled) options = {...options,system:await discoverSystemProxy(signal)};
+    }
     const {tcp, transport} = await documentSocket(target, signal, resolve, options, hop === 0 && fixedRawLicense(target) ? target.hostname : undefined);
     const reply = await getOne(target, tcp, signal, {documentOnly: true, documentOffset:offset, observe:options.observe});
     if (reply.window) return {...reply.window, finalUrl: target.href, transport};

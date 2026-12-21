@@ -21,7 +21,7 @@ const errors = {
   shell_timeout: ["execution", "check_command", "Command timed out."],
   shell_failed: ["execution", "check_command", "Shell execution failed."],
   cancelled: ["execution", "stop", "Operation cancelled."],
-  synthetic_dns: ["policy", "ask_operator", "Synthetic DNS blocked. Check DNS or supply the document. For HTTPS on macOS, check the static loopback proxy and retry."],
+  synthetic_dns: ["policy", "ask_operator", "Synthetic DNS blocked. Check DNS, the macOS VPN route or trusted proxy, or supply the document."],
   proxy_failed: ["transport", "check_connection", "Trusted proxy failed. Check the local HTTPS proxy and port."],
   destination_denied: ["policy", "ask_operator", "Public destination denied. Ask the operator to check DNS or supply the document."],
   document_denied: ["policy", "check_source", "Document rejected. Check the public URL and document format."],
@@ -234,6 +234,9 @@ export function validateToolOutcome(result: ToolResult, args?: JsonObject): void
     : toolSuccess(value.data.kind === "page_reference" ? "web_fetch" : value.data.kind, result,
       // Document validation canonicalizes the supplied URL before execution.
       result.toolName === "web_fetch" ? undefined : args);
+  // Previously sealed v1 records used this exact pre-VPN operator hint.
+  if (value.kind === "failure" && value.code === "synthetic_dns" &&
+      isDeepStrictEqual(value,{...expected,explanation:"Synthetic DNS blocked. Check DNS or supply the document. For HTTPS on macOS, check the static loopback proxy and retry."})) return;
   requireOutput(isDeepStrictEqual(value, expected));
 }
 

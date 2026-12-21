@@ -1,3 +1,10 @@
+import childProcess from "node:child_process";
+import { promisify } from "node:util";
+import tls from "node:tls";
+import http from "node:http";
+import { Readable } from "node:stream";
+import { EventEmitter } from "node:events";
+import { discoverSystemProxy } from "../src/sandbox/native/system-proxy.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { once } from "node:events";
@@ -5,7 +12,7 @@ import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { createWebFetch } from "../src/tools/web-fetch.ts";
-import { fetchPublicDocument, UpstreamHttpError } from "../src/sandbox/native/network.ts";
+import { fetchPublicDocument, fetchRepositoryPart, UpstreamHttpError } from "../src/sandbox/native/network.ts";
 
 const mode = () => "native-macos-public";
 const url = "https://docs.example.org/path?x=2&x=1";
@@ -304,4 +311,201 @@ test("RETRY1 direct waits also guard LICENSE fallback and both directions of REA
     assert.match(JSON.stringify(first===root?a:b),/metadata retained/);
     assert.deepEqual(reads,first===root?["metadata","readme"]:["readme","metadata"]);
   }
+});
+
+const vpnDoc = "https://raw.githubusercontent.com/example/docs/main/SKILL.md";
+const disabled = "<dictionary> {\n  FTPPassive : 1\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}\n";
+const vpnIP = "198.19.0.4";
+const networkRoute = `   route to: ${vpnIP}
+destination: 128.0.0.0
+       mask: 128.0.0.0
+    gateway: 198.18.0.1
+  interface: utun7
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING>
+ recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire
+       0         0         0         0         0         0      9000         0
+`;
+const cachedRoute = networkRoute.replace("128.0.0.0\n       mask: 128.0.0.0",vpnIP)
+  .replace("GATEWAY,DONE,STATIC,PRCLONING","GATEWAY,HOST,DONE,WASCLONED,IFSCOPE,IFREF");
+
+// Substitute only host effects. All policy decisions, retry and redirect
+// handling, and tool receipts use the production code on either CI platform.
+function vpnFixture(t: import("node:test").TestContext) {
+  const original = {platform:process.platform, connect:net.connect, secure:tls.connect, get:http.get, exec:childProcess.execFile};
+  const platform = (value:string)=>Object.defineProperty(process,"platform",{value});
+  const calls = {route:[] as string[], dial:[] as string[], tls:[] as string[], get:[] as string[]};
+  const state = {mode:mode(),settings:disabled, ips:[vpnIP,"198.18.0.5"], peer:vpnIP, port:443, authorized:true,
+    route:async (_s:AbortSignal)=>networkRoute, status:[200], redirect:vpnDoc, stderr:""};
+  platform("darwin");
+  childProcess.execFile = Object.assign(()=>assert.fail(),{[promisify.custom]:async (file:string,args:string[],options:import("node:child_process").ExecFileOptions)=>{
+    assert.equal(options.cwd,"/");
+    assert.deepEqual(options.env,{LC_ALL:"C"});
+    assert.ok(options.timeout && options.timeout<=1500 && options.maxBuffer && options.maxBuffer<=65536 && !options.shell);
+    if(file==="/usr/sbin/scutil") {
+      assert.deepEqual(args,["--proxy"]);
+      return {stdout:state.settings,stderr:""};
+    }
+    calls.route.push(file);
+    assert.equal(file,"/sbin/route");
+    assert.deepEqual(args,["-n","get",vpnIP]);
+    assert.ok(options.signal);
+    return {stdout:await state.route(options.signal),stderr:state.stderr};
+  }}) as unknown as typeof childProcess.execFile;
+  net.connect = ((options:net.TcpNetConnectOpts)=>{
+    calls.dial.push(options.host!);
+    assert.equal(options.host,vpnIP); assert.equal(options.port,443); assert.equal(options.family,4);
+    const socket = new net.Socket();
+    Object.defineProperties(socket,{remoteAddress:{value:state.peer},remotePort:{value:state.port}});
+    process.nextTick(()=>socket.emit("connect"));
+    return socket;
+  }) as typeof net.connect;
+  tls.connect = ((options:tls.ConnectionOptions)=>{
+    calls.tls.push(options.servername!);
+    assert.equal(options.rejectUnauthorized,true);
+    assert.equal(options.ca,tls.rootCertificates);
+    assert.ok(options.checkServerIdentity?.("unrelated", {subjectaltname:"DNS:unrelated"} as tls.PeerCertificate));
+    const socket = Object.assign(options.socket!,{authorized:state.authorized});
+    process.nextTick(()=>socket.emit("secureConnect"));
+    return socket;
+  }) as typeof tls.connect;
+  http.get = ((opts:http.RequestOptions)=>{
+    calls.get.push(opts.hostname!);
+    assert.equal((opts.headers as http.OutgoingHttpHeaders).Host,opts.hostname);
+    const request = new EventEmitter();
+    const response = Object.assign(Readable.from([Buffer.from("evidence")]),{
+      statusCode:state.status.shift()??200, headers:{"content-type":"text/plain",location:state.redirect}});
+    process.nextTick(()=>request.emit("response",response));
+    return request;
+  }) as typeof http.get;
+  syncBuiltinESMExports();
+  t.after(()=>{
+    platform(original.platform); net.connect=original.connect; tls.connect=original.secure;
+    http.get=original.get; childProcess.execFile=original.exec; syncBuiltinESMExports();
+  });
+  const resolve=async()=>state.ips;
+  let transport="";
+  const tool=createWebFetch({mode:()=>state.mode,githubProxy:false,repositoryTransport:()=>transport,
+    repository:async (slug,part,s,observe)=>fetchRepositoryPart(slug,part,s,await discoverSystemProxy(s),resolve,t=>transport=t,observe),
+    document:async(target,s,offset,observe)=>fetchPublicDocument(target,s,resolve,{offset,observe,system:await discoverSystemProxy(s)})});
+  return {calls,state,platform,read:(url=vpnDoc,signal?:AbortSignal)=>run(tool,url,signal)};
+}
+
+test("VPN1 pins the selected numeric peer on network and cached host routes before GitHub TLS",async t=>{
+  const {calls,state,read}=vpnFixture(t);
+  for (const target of [vpnDoc,api,"https://github.com/example/docs?tab=code"]) {
+    const reply=await read(target);
+    assert.equal(reply.isError,undefined,JSON.stringify(reply));
+    assert.equal((reply.details as Record<string,unknown>).transport,"macos-vpn");
+    assert.deepEqual((reply.details as Record<string,unknown>).webRead,{attempts:1,sent:1});
+    assert.doesNotMatch(JSON.stringify(reply),/198\.19|utun/);
+    state.route=async()=>cachedRoute;
+  }
+  assert.deepEqual(calls.dial,[vpnIP,vpnIP,vpnIP]);
+  assert.equal(calls.route.length,3);
+  assert.deepEqual(calls.tls,["raw.githubusercontent.com","api.github.com","github.com"]);
+  assert.deepEqual(calls.get,calls.tls);
+});
+
+test("DENY1 requires disabled proxies, exact GitHub HTTPS names and exclusively synthetic IPv4",async t=>{
+  const {calls,state,read,platform}=vpnFixture(t);
+  state.mode="native-macos-offline";
+  assert.equal((await read()).failure?.code,"permission_denied");
+  state.mode=mode();
+  for(const target of [url,"http://github.com/", "https://github.com./","https://evilgithub.com/",
+    "https://github.com.example.org/", "https://198.19.0.4/", "https://localhost/"]) assert.ok((await read(target)).isError);
+  for(const ips of [[],["127.0.0.1"],["192.168.1.1"],["198.51.100.1"],[vpnIP,"1.1.1.1"],[vpnIP,"::1"],["::ffff:"+vpnIP]]) {
+    state.ips=ips;
+    assert.ok((await read()).isError);
+  }
+  state.ips=[vpnIP];
+  platform("linux"); assert.ok((await read()).isError); platform("darwin");
+  for(const settings of ["","<dictionary> {\n}", disabled.slice(0,-3),disabled+"garbage",
+    ...["HTTPSEnable : 1","HTTPSEnable : 0","HTTPSEnable : nonsense","HTTPEnable : 1","SOCKSEnable : 1",
+      "ProxyAutoConfigEnable : 1","ProxyAutoDiscoveryEnable : 1","ExceptionsList : <array> {\n    0 : *.githubusercontent.com\n  }",
+      "HTTPSProxy : 127.0.0.1","unknown : 0"].map(line=>disabled.replace("}", "  "+line+"\n}"))]) {
+    state.settings=settings;
+    assert.ok((await read()).isError);
+  }
+  assert.deepEqual(calls,{route:[],dial:[],tls:[],get:[]});
+});
+
+test("DENY1 rejects malformed, conflicting, failed and non-tunnel route reports before dialing",async t=>{
+  const {calls,state,read}=vpnFixture(t);
+  for(const value of ["", "interface: utun7", networkRoute.slice(0,-12),networkRoute+"  interface: en0\n",
+    networkRoute.replace(vpnIP,"198.19.0.5"),networkRoute.replace("128.0.0.0","0.0.0.0"),
+    ...["en0","utun","utun7x","utun7\ninterface: utun7"].map(name=>networkRoute.replace("utun7",name)),
+    ...["REJECT","BLACKHOLE","DOWN","UP,UP"].map(flag=>networkRoute.replace("UP",flag))]) {
+    state.route=async()=>value;
+    assert.equal((await read()).failure?.code,"synthetic_dns");
+  }
+  state.route=async()=>{throw Error("hidden");};
+  assert.equal((await read()).failure?.code,"synthetic_dns");
+  state.route=async()=>networkRoute;state.stderr="warning";
+  assert.equal((await read()).failure?.code,"synthetic_dns");
+  assert.deepEqual(calls.dial,[]);
+});
+
+test("VPN1 peer, port and certificate failures cannot send HTTP",async t=>{
+  const {calls,state,read}=vpnFixture(t);
+  state.peer="198.18.0.5"; assert.ok((await read()).isError);
+  state.peer=vpnIP; state.port=444; assert.ok((await read()).isError);
+  state.port=443; state.authorized=false; assert.ok((await read()).isError);
+  assert.equal(calls.dial.length,3);assert.equal(calls.tls.length,1);
+  assert.deepEqual(calls.get,[]);
+});
+
+test("LIFE1 changes of route on redirects and retries, API 403 and abort during verification",async t=>{
+  const {calls,state,read}=vpnFixture(t);
+  for(const status of [302,503]){
+    let checks=0;
+    state.status=[status];state.route=async()=>++checks===1?networkRoute:"";
+    const reply=await read();
+    assert.equal(reply.failure?.code,"synthetic_dns");
+    assert.equal(checks,2);
+    assert.match(JSON.stringify(reply.details),/"sent":1/);
+  }
+  state.status=[403];state.route=async()=>cachedRoute;
+  assert.equal((await read(api)).failure?.code,"http_forbidden");
+  const stop=new AbortController();
+  state.route=async s=>{stop.abort();assert.ok(s.aborted);return networkRoute;};
+  assert.equal((await read(vpnDoc,stop.signal)).failure?.code,"cancelled");
+  await flush();
+  assert.equal(calls.route.length,6);assert.equal(calls.dial.length,3);assert.equal(calls.get.length,3);
+});
+
+test("DENY1 redirects cannot carry tunnel approval into another destination or changed proxy state",async t=>{
+  const {state,calls,read}=vpnFixture(t);
+  for (const target of [url,"https://github.com:444/","https://github.com.example.org/",
+    "https://198.19.0.4/","http://github.com/","https://127.0.0.1/"]) {
+    state.status=[302];state.redirect=target;
+    const before=calls.route.length;
+    assert.ok((await read()).isError);
+    assert.equal(calls.route.length,before+1);
+    assert.equal(calls.dial.length,before+1);
+    assert.equal(calls.get.length,before+1);
+  }
+  state.status=[302];state.redirect=vpnDoc;
+  state.route=async()=>{state.settings=disabled.replace("HTTPEnable : 0","ProxyAutoConfigEnable : 1");return networkRoute;};
+  assert.equal((await read()).failure?.code,"synthetic_dns");
+  assert.equal(calls.dial.length,7);
+});
+
+test("LIFE1 delayed route checks share the invocation deadline and cannot dial after either timeout",async t=>{
+  const {calls,state,read}=vpnFixture(t);
+  const advance=clock(t);
+  const pending:Array<{signal:AbortSignal; done:()=>void}>=[];
+  state.route=signal=>new Promise(resolve=>pending.push({signal,done:()=>resolve(networkRoute)}));
+  const result=read();
+  await flush();
+  await advance(7500);
+  assert.equal(pending[0]!.signal.aborted,true);
+  await advance(100);
+  await advance(7400);
+  assert.equal((await result).failure?.code,"transport_timeout");
+  assert.equal(pending[1]!.signal.aborted,true);
+  for (const task of pending) task.done();
+  await flush();
+  assert.equal(calls.route.length,2);
+  assert.deepEqual(calls.dial,[]);
+  assert.deepEqual(calls.get,[]);
 });

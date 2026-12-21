@@ -1,7 +1,7 @@
 import { basename, resolve } from 'node:path';
 import { decodeTaskInput } from '../input/task-envelope.ts';
 import type { JsonObject, ToolOutcome, ToolResult } from '../protocol/canonical-protocol.ts';
-import { documentUrl } from '../sandbox/native/network.ts';
+import { documentUrl, githubVpnOrigin } from '../sandbox/native/network.ts';
 import { readSummary, toolSuccess, validatePageHistory, validateToolOutcome } from '../protocol/tool-outcome.ts';
 import { repositoryQuestion } from '../runtime/repository-overview.ts';
 import { terminalText } from './daily-editor.ts';
@@ -167,7 +167,11 @@ function inspect(call: Call, event: Record<string,unknown>, pages: Map<string,st
      if(call.args?.offset!==undefined && call.args.offset!==outcome.data.offset)throw Error();
      validatePageHistory(result,{url,offset:outcome.data.offset},pages);
     }else{
-     documentUrl(page.source);
+     const source=documentUrl(page.source);
+     if(object(result.details) && result.details.transport==='macos-vpn'){
+      if(!githubVpnOrigin(source)||!call.readSummary||!object(result.details.webRead)||!result.details.webRead.sent)throw Error();
+      call.readSummary.text+=' · macOS VPN';
+     }
      // Older archives omitted the offset. Their bodies remain readable, but
      // absence cannot establish that a later reference matches page zero.
      const offset=event.pageOffset===undefined?call.args?.offset:event.pageOffset;

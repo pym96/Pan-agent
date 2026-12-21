@@ -14,7 +14,7 @@ import {ManualFallback} from "../src/sandbox/fallback.ts";
 import {validateCanonicalContext,validateToolResult} from "../src/protocol/canonical-protocol.ts";
 import {createPanTrustedLocalTools} from "../src/tools/pan-trusted-local-tools.ts";
 import {createWebFetch} from "../src/tools/web-fetch.ts";
-import {Denied, destination, UpstreamHttpError} from "../src/sandbox/native/network.ts";
+import {Denied, destination, SyntheticDnsDenied, UpstreamHttpError} from "../src/sandbox/native/network.ts";
 import {AuthorizationFailure} from "../src/runtime/authorization.ts";
 
 const canary = "/private/SECRET-canary\nSTACK: Authorization: bearer fake";
@@ -482,4 +482,34 @@ test("OBS1 live and held upstream responses survive replay, with no synthetic fa
   assert.match(view.lines[3]!,/attempts=2.*Returned/);
   assert.match(view.lines[4]!,/http_error.*attempts=0.*prior wait active/);
   assert.match(f.wire()[2]!,/prior wait active/);
+});
+
+test("LIFE1 VPN details require GitHub provenance and a send, preserve old synthetic denials",async t=>{
+  const raw="https://raw.githubusercontent.com/acme/docs/main/guide";
+  const f=await fixture(t,"deepseek",[[fetch(raw),fetch("https://docs.example.org/a")],[]]);
+  const web=createWebFetch({mode:()=>mode,githubProxy:false,repository:async()=>assert.fail(),
+    document:async (target,_signal,_offset,observe)=>{
+      if(target.href!==raw)throw new SyntheticDnsDenied();
+      observe!("send");
+      return {text:"guide",finalUrl:raw,transport:"macos-vpn"};
+    }});
+  const run=await f.start([web]).runTask("Read documents");
+  const records=await f.store.readArchive(run.runId);
+  const view=ToolActivity.replay(records,run.runId);
+  assert.match(view.lines[0]!,/GETs=1.*macOS VPN/);
+  assert.doesNotMatch(view.settledSummary,/GETs=1|utun/);
+  assert.match(f.wire()[1]!,/synthetic_dns.*VPN/);
+  const legacy="Synthetic DNS blocked. Check DNS or supply the document. For HTTPS on macOS, check the static loopback proxy and retry.";
+  const replay=(explanation:string)=>ToolActivity.replay(records.map(row=>{
+    if(row.type!=="tool.settled")return row;
+    if(row.isError)return {...row,outcome:{...row.outcome as JsonObject,explanation}};
+    return {...row,details:{...row.details as JsonObject,webRead:{attempts:1}}};
+  }),run.runId);
+  const foreign="https://example.org/guide";
+  const forged=records.map(row=>row.type==="tool.settled" && !row.isError
+    ? {...row,text:String(row.text).replaceAll(raw,foreign),details:{...row.details as JsonObject,source:foreign}}:row);
+  assert.match(ToolActivity.replay(forged,run.runId).lines[0]!,/Diagnostic unavailable/);
+  assert.match(replay(legacy).lines[0]!,/Diagnostic unavailable/);
+  assert.match(replay(legacy).lines[1]!,/synthetic_dns/);
+  assert.match(replay(legacy+canary).lines[1]!,/Diagnostic unavailable/);
 });

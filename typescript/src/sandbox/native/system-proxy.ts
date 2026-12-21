@@ -7,6 +7,7 @@ export interface SystemProxy {
   endpoint?: LoopbackProxy;
   bypass: (hostname: string) => boolean;
   limitation?: string;
+  proxiesDisabled?: true;
 }
 const direct: SystemProxy = {bypass: () => false};
 const unsupported = (why: string): SystemProxy => ({...direct, limitation: why});
@@ -28,8 +29,23 @@ function bypassRule(pattern: string): ((name: string) => boolean) | undefined {
   return name => regex.test(name);
 }
 
+// A direct public GET is also the fallback for unknown settings. Only a
+// complete, unambiguous disabled snapshot can authorize a tunnel check.
+function disabledSnapshot(raw: string): boolean {
+  const lines = raw.replace(/\n$/, "").split("\n");
+  if (lines.shift() !== "<dictionary> {" || lines.pop() !== "}") return false;
+  const seen = new Set<string>();
+  for (const line of lines) {
+    const entry = /^  (FTPPassive|HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable) : ([01])$/.exec(line);
+    if (!entry || seen.has(entry[1]!) || entry[1] !== "FTPPassive" && entry[2] !== "0") return false;
+    seen.add(entry[1]!);
+  }
+  return seen.has("HTTPSEnable");
+}
+
 export function parseSystemProxy(raw: string): SystemProxy {
   if (!raw.startsWith("<dictionary> {")) return unsupported("unrecognized macOS proxy settings");
+  if (disabledSnapshot(raw)) return {...direct, proxiesDisabled:true};
   const values = new Map([...raw.matchAll(/^  (\w+) : (.+)$/gm)].map(m => [m[1]!, m[2]!.trim()]));
   if (values.get("ProxyAutoConfigEnable") === "1" || values.get("ProxyAutoDiscoveryEnable") === "1")
     return unsupported("PAC and automatic proxy discovery are unsupported");
@@ -62,9 +78,51 @@ export async function discoverSystemProxy(signal?: AbortSignal): Promise<SystemP
   signal?.throwIfAborted();
   if (process.platform !== "darwin") return direct;
   try {
-    const {stdout} = await promisify(execFile)("/usr/sbin/scutil", ["--proxy"], {
-      signal, env: {LC_ALL: "C"}, cwd: "/", timeout: 1500, maxBuffer: 65536, encoding: "utf8",
+    const {stdout, stderr} = await promisify(execFile)("/usr/sbin/scutil", ["--proxy"], {
+      signal, env: {LC_ALL: "C"}, cwd: "/", timeout: 1500, killSignal: "SIGKILL", maxBuffer: 65536, encoding: "utf8",
     });
+    if (stderr) return unsupported("macOS system proxy settings unavailable");
     return parseSystemProxy(stdout);
   } catch { signal?.throwIfAborted(); return unsupported("macOS system proxy settings unavailable"); }
+}
+
+// The kernel may report the matching network or a cloned host route.
+// Validate the complete numeric report, including the queried address,
+// instead of looking for a tunnel name anywhere in the command output.
+function tunnelRoute(output: string, ip: string): boolean {
+  const lines = output.replace(/\n$/, "").split("\n").map(line => line.replace(/^ +| +$/g,""));
+  if (lines.shift() !== "route to: " + ip) return false;
+  const target = /^destination: ([\d.]+)$/.exec(lines.shift() ?? "")?.[1];
+  if (!target || isIP(target) !== 4) return false;
+  const host = !lines[0]?.startsWith("mask:");
+  if (host) {
+    if (target !== ip) return false;
+  } else {
+    const mask = /^mask: ([\d.]+)$/.exec(lines.shift()!)?.[1];
+    if (!mask || isIP(mask) !== 4) return false;
+    const bits = mask.split(".").map(octet => Number(octet).toString(2).padStart(8,"0")).join("");
+    if (!/^1*0*$/.test(bits)) return false;
+    const octets = mask.split(".");
+    if (ip.split(".").map((part,i) => Number(part) & Number(octets[i])).join(".") !== target) return false;
+  }
+  const gateway = /^gateway: ([\d.]+)$/.exec(lines.shift() ?? "")?.[1];
+  if (!gateway || isIP(gateway) !== 4 || !/^interface: utun(?:0|[1-9]\d{0,4})$/.test(lines.shift() ?? "")) return false;
+  const flags = /^flags: <([A-Z,]+)>$/.exec(lines.shift() ?? "")?.[1]?.split(",");
+  if (!flags || flags.length !== new Set(flags).size || flags.includes("HOST") !== host ||
+      !["UP","GATEWAY","DONE"].every(f => flags.includes(f)) ||
+      !flags.every(f => ["UP","GATEWAY","HOST","DONE","STATIC","PRCLONING","WASCLONED","IFSCOPE","IFREF"].includes(f))) return false;
+  return lines.length === 2 && lines[0]!.replace(/ +/g," ") === "recvpipe sendpipe ssthresh rtt,msec rttvar hopcount mtu expire"
+    && /^\d+(?: +\d+){7}$/.test(lines[1]!);
+}
+
+export async function macTunnelRoute(ip: string, signal: AbortSignal): Promise<boolean> {
+  signal.throwIfAborted();
+  if (process.platform !== "darwin" || isIP(ip) !== 4) return false;
+  try {
+    const {stdout, stderr} = await promisify(execFile)("/sbin/route", ["-n","get",ip], {
+      signal, env:{LC_ALL:"C"}, cwd:"/", timeout:1500, killSignal:"SIGKILL", maxBuffer:4096, encoding:"utf8",
+    });
+    signal.throwIfAborted();
+    return !stderr && tunnelRoute(stdout,ip);
+  } catch { signal.throwIfAborted(); return false; }
 }

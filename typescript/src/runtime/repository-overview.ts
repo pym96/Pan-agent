@@ -283,7 +283,7 @@ function readmeExcerpt(body: Buffer): string {
 }
 
 function failure(error: unknown, proxy: boolean): string {
-  if (error instanceof SyntheticDnsDenied) return "Synthetic DNS destination denied. Check DNS or the macOS static loopback HTTPS proxy. For a trusted local GitHub proxy, restart with --github-proxy-port PORT.";
+  if (error instanceof SyntheticDnsDenied) return "Synthetic DNS destination denied. Check DNS, the macOS VPN route or the static loopback HTTPS proxy. For a trusted local GitHub proxy, restart with --github-proxy-port PORT.";
   if (error instanceof ProxyTransportError) return "GitHub HTTPS request failed. Check the trusted local proxy port.";
   if (error instanceof Denied) return error.message.includes("redirect")
     ? "GitHub redirected this request. Open the repository in your browser and submit its current root URL."
