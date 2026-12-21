@@ -42,9 +42,9 @@ function retryDelay(header: string): number {
   if (/^\d+$/.test(value)) return Number(value) * 1000;
   const date = new Date(value);
   return Number.isFinite(date.getTime()) && date.toUTCString() === value
-    ? Math.max(0, date.getTime() - Date.now()) : Infinity;
+    ? Math.max(0, date.getTime() - Date.now()) : NaN;
 }
-export type ObserveRead = (phase: "check" | "send" | "response" | "redirect") => void;
+export type ObserveRead = (phase: "check" | "send" | "response" | "redirect" | "target", target?: URL) => void;
 export class UpstreamHttpError extends Error {
   readonly status: number;
   readonly rateLimited: boolean;
@@ -57,6 +57,8 @@ export class UpstreamHttpError extends Error {
     this.retryAfterMs = delay;
   }
 }
+// A stored wait conveys the earlier status but is not a fresh HTTP response.
+export class DeferredRead extends UpstreamHttpError {}
 export type ResolveAddresses = (name: string) => Promise<readonly string[]>;
 const systemResolve: ResolveAddresses = async (name) =>
   (await lookup(name.endsWith(".") ? name : name + ".", { all: true, verbatim: true })).map((record) => record.address);
@@ -382,6 +384,7 @@ export async function fetchPublicDocument(url: URL, signal: AbortSignal, resolve
   for (let hop = 0; hop <= 5; hop++) {
     target = documentUrl(target.href);
     signal.throwIfAborted();
+    if (hop > 0) options.observe?.("target", target);
     const {tcp, transport} = await documentSocket(target, signal, resolve, options, hop === 0 && fixedRawLicense(target) ? target.hostname : undefined);
     const reply = await getOne(target, tcp, signal, {documentOnly: true, documentOffset:offset, observe:options.observe});
     if (reply.window) return {...reply.window, finalUrl: target.href, transport};
@@ -398,12 +401,16 @@ export function validRepository(slug: string): boolean {
     && ![".", ".."].includes(slug.split("/")[1]!);
 }
 
+export function repositoryEndpoint(slug: string, part: RepositoryPart): string {
+  return "https://api.github.com/repos/" + slug + (part === "metadata" ? "" : "/" + part);
+}
+
 /** The public repository capability accepts a validated slug and fixed GitHub endpoints. */
 export async function fetchRepositoryPart(slug: string, part: RepositoryPart, signal: AbortSignal,
     proxyPort?: number | SystemProxy, resolve: ResolveAddresses = systemResolve,
     observeTransport?: (transport: string) => void, observe?: ObserveRead): Promise<Buffer> {
   if (!validRepository(slug) || !["metadata", "readme", "license"].includes(part)) throw new Denied("invalid repository");
-  const url = new URL("https://api.github.com/repos/" + slug + (part === "metadata" ? "" : "/" + part));
+  const url = new URL(repositoryEndpoint(slug, part));
   observe?.("check");
   const connection = typeof proxyPort === "number"
     ? {tcp: await proxyTunnel({host: "127.0.0.1", port: proxyPort}, "api.github.com:443", signal), transport: "github-loopback-proxy"}

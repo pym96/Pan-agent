@@ -195,6 +195,7 @@ test("ROUTE1 RETRY1 real HTTP parser, DNS revalidation and no retry past respons
       res.write("incomplete");
       setImmediate(()=>res.socket?.destroy());
     } else if(req.url==="/limit")res.writeHead(429,{"Retry-After":"32"}).end();
+    else if(req.url==="/entry")res.writeHead(302,{Location:"/limit"}).end();
     else if(req.url==="/forbid")res.writeHead(403).end();
     else if(req.url==="/redirect")res.writeHead(302,{Location:"/unavailable"}).end();
     else if(req.url==="/unavailable")res.writeHead(502).end();
@@ -230,6 +231,17 @@ test("ROUTE1 RETRY1 real HTTP parser, DNS revalidation and no retry past respons
   assert.equal(redirect.failure?.code,"http_error");
   assert.match(JSON.stringify(redirect.details),/"redirects":1/);
   assert.deepEqual(requests,["/unavailable","/reset","/reset","/limit","/forbid","/partial","/redirect","/unavailable"]);
+  for(const first of ["/entry","/limit"]){
+    const signal=new AbortController().signal;
+    const begin=requests.length;
+    const request=(path:string)=>run(tool,"http://docs.example.org"+path,signal);
+    assert.equal((await request(first)).failure?.code,"rate_limited");
+    const held=await request(first==="/entry"?"/limit":"/entry");
+    assert.equal(held.failure?.code,"rate_limited");
+    assert.doesNotMatch(JSON.stringify(held),/docs.example.org|\/limit/);
+    assert.deepEqual(requests.slice(begin),first==="/entry"?["/entry","/limit"]:["/limit","/entry"]);
+    assert.match(JSON.stringify(await request("/limit?")),/received/);
+  }
 });
 
 test("RETRY1 license rate limit selects the explicit raw fallback immediately", async()=>{
@@ -241,4 +253,55 @@ test("RETRY1 license rate limit selects the explicit raw fallback immediately", 
   assert.deepEqual(calls,["license","https://raw.githubusercontent.com/example/docs/HEAD/LICENSE"]);
   assert.match(JSON.stringify(result.content),/HTTP 429.*rate limited.*LICENSE/);
   assert.deepEqual(result.details && (result.details as {webRead:unknown}).webRead,{attempts:2,fallback:429});
+});
+
+test("RETRY1 raw and API waits stay separate across fallback and survive excessive delays", async t=>{
+  const advance=clock(t);
+  const raw="https://raw.githubusercontent.com/example/docs/HEAD/LICENSE";
+  for (const delay of ["30","9007199254741","9".repeat(400)]) {
+    const reads:string[]=[];
+    const signal=new AbortController().signal;
+    const tool=createWebFetch({mode,githubProxy:false,
+      repository:async(_,part)=>{reads.push(part);throw new UpstreamHttpError(429,true,delay);},
+      document:async source=>{
+        reads.push(source.href);
+        if(reads.length===2)throw new UpstreamHttpError(429,true,"1");
+        return {text:"usable",finalUrl:source.href};
+      }});
+    const request=(target:string)=>run(tool,target,signal);
+    assert.equal((await request(api+"/license")).failure?.code,"rate_limited");
+    assert.equal((await request(raw)).failure?.code,"rate_limited");
+    await advance(1050);
+    assert.match(JSON.stringify(await request(raw)),/usable/);
+    assert.equal((await request(api+"/license")).failure?.code,"rate_limited");
+    assert.deepEqual(reads,["license",raw,raw]);
+    await advance(28950);
+    await request(api+"/license");
+    assert.equal(reads.filter(r=>r==="license").length,delay==="30"?2:1);
+  }
+});
+
+test("RETRY1 direct waits also guard LICENSE fallback and both directions of README and overview",async()=>{
+  const raw="https://raw.githubusercontent.com/example/docs/HEAD/LICENSE", root="https://github.com/example/docs";
+  const reads:string[]=[];
+  const tool=createWebFetch({mode,githubProxy:false,
+    repository:async(slug,part)=>{
+      reads.push(part);
+      if(part==="metadata")return Buffer.from(JSON.stringify({private:false,full_name:slug,description:"metadata retained"}));
+      if(part==="license")throw new UpstreamHttpError(403);
+      throw new UpstreamHttpError(429,true,"30");
+    },document:async source=>{reads.push(source.href);throw new UpstreamHttpError(429,true,"30");}});
+  const caller=new AbortController();
+  await run(tool,raw,caller.signal);
+  const blocked=await run(tool,api+"/license",caller.signal);
+  assert.equal(blocked.failure?.code,"rate_limited");
+  assert.deepEqual(reads,[raw,"license"]);
+  for(const first of [root,api+"/readme"]){
+    reads.length=0;
+    const signal=new AbortController().signal;
+    const a=await run(tool,first,signal);
+    const b=await run(tool,first===root?api+"/readme":root,signal);
+    assert.match(JSON.stringify(first===root?a:b),/metadata retained/);
+    assert.deepEqual(reads,first===root?["metadata","readme"]:["readme","metadata"]);
+  }
 });

@@ -1,5 +1,5 @@
 import { decodeTaskInput, maxSkills } from "../input/task-envelope.ts";
-import { documentUrl, Denied, DocumentDenied, SyntheticDnsDenied, type ObserveRead, ProxyTransportError, UpstreamHttpError, validRepository, type RepositoryPart } from "../sandbox/native/network.ts";
+import { documentUrl, Denied, DocumentDenied, DeferredRead, SyntheticDnsDenied, type ObserveRead, ProxyTransportError, UpstreamHttpError, validRepository, type RepositoryPart } from "../sandbox/native/network.ts";
 import { EMPTY_USAGE, type KernelRunResult } from "./agent-kernel.ts";
 
 export type RepositoryRead = (slug: string, part: RepositoryPart, signal: AbortSignal, observe?: ObserveRead) => Promise<Buffer>;
@@ -288,6 +288,7 @@ function failure(error: unknown, proxy: boolean): string {
   if (error instanceof Denied) return error.message.includes("redirect")
     ? "GitHub redirected this request. Open the repository in your browser and submit its current root URL."
     : "Native GET policy denied the destination. DNS may resolve GitHub to a reserved or local address. Check DNS, or restart Pan with --github-proxy-port PORT for a trusted local HTTP CONNECT proxy.";
+  if (error instanceof DeferredRead) return "An earlier response requires a wait before repeating this request.";
   if (error instanceof UpstreamHttpError) {
     if (error.status === 404) return "GitHub HTTP 404. Check the owner and repository name and confirm it is publicly visible.";
     if (error.rateLimited) return "GitHub HTTP " + error.status + " rate limit reached. Try again later.";
@@ -361,7 +362,7 @@ export async function repositoryOverview(question: RepositoryQuestion, mode: unk
     try {
       lines.push(readmeExcerpt(await get("readme")));
     } catch (error) {
-      if (!(error instanceof UpstreamHttpError) || error.status !== 404) throw error;
+      if (!(error instanceof UpstreamHttpError) || error instanceof DeferredRead || error.status !== 404) throw error;
       lines.push("GitHub returned 404 for the README. No public README was available.");
     }
     return cancelled.aborted ? stop() : result("completed", "public_repository_overview", lines.join("\n"));

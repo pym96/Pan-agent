@@ -421,3 +421,65 @@ for (const provider of ["kimi","deepseek"] as const) {
     assert.equal(attempts.length,4);
   });
 }
+
+test("OBS1 reject conflicting send counts, foreign fallback provenance and policy waits", async t=>{
+  const f=await fixture(t,"deepseek",[[fetch(),fetch("https://docs.example.org/a"),
+    fetch("https://docs.example.org/b"),fetch("https://docs.example.org/c"),
+    fetch("https://api.github.com/repos/acme/docs/license")],[]]);
+  let transient=true;
+  const web=createWebFetch({mode:()=>mode,githubProxy:false,
+    repository:async (slug,part)=>{
+      if(part==="license")throw new UpstreamHttpError(403);
+      return Buffer.from(part==="metadata"?JSON.stringify({full_name:slug,private:false}):"excerpt");
+    },
+    document:async target=>{
+      if(transient){transient=false;throw new UpstreamHttpError(503);}
+      if(target.pathname==="/b")throw new UpstreamHttpError(403);
+      if(target.pathname==="/c")throw new Denied("policy");
+      return {text:"source",finalUrl:target.href};
+    }});
+  const result=await f.start([web]).runTask("Read public documents");
+  const records=await f.store.readArchive(result.runId);
+  const view=ToolActivity.replay(records,result.runId);
+  assert.equal(view.outcomes,"3 succeeded · 2 failed");
+  assert.match(view.lines[4]!,/LICENSE fallback after HTTP 403/);
+  const invalid=[
+    {attempts:2,sent:2,fallback:403},
+    {attempts:2,sent:1,retry:"HTTP 503"},
+    {attempts:2,sent:0,retry:"HTTP 503"},
+    {attempts:0,sent:0,waitSeconds:3600},
+    {attempts:2,sent:2,fallback:429},
+  ];
+  for(const [index,webRead] of invalid.entries()){
+    const id=f.events[index]!.toolCallId;
+    const replay=ToolActivity.replay(records.map(row=>row.type==="tool.settled"&&row.toolCallId===id
+      ?{...row,details:{...row.details as JsonObject,webRead}}:row),result.runId);
+    assert.match(replay.lines[index]!,/Diagnostic unavailable/);
+    assert.doesNotMatch(replay.settledSummary,/3600/);
+  }
+});
+
+test("OBS1 live and held upstream responses survive replay, with no synthetic fallback receipt", async t=>{
+  const raw="https://raw.githubusercontent.com/acme/docs/HEAD/LICENSE";
+  const api="https://api.github.com/repos/acme/docs";
+  const f=await fixture(t,"deepseek",[[fetch(raw),fetch(api+"/license"),fetch(raw),fetch(),fetch(api+"/readme")],[]]);
+  const sends:string[]=[];
+  const web=createWebFetch({mode:()=>mode,githubProxy:false,
+    repository:async (slug,part)=>{
+      sends.push(part);
+      if(part==="license")throw new UpstreamHttpError(403);
+      if(part==="readme")throw new UpstreamHttpError(404,false,"30");
+      return Buffer.from(JSON.stringify({full_name:slug,private:false}));
+    },
+    document:async target=>{sends.push(target.href); throw new UpstreamHttpError(429,true,"30");}});
+  const result=await f.start([web]).runTask("Check public documents");
+  const view=ToolActivity.replay(await f.store.readArchive(result.runId),result.runId);
+  assert.deepEqual(sends,[raw,"license","metadata","readme"]);
+  assert.equal(view.outcomes,"1 succeeded · 4 failed");
+  assert.doesNotMatch(view.lines.join("\n"),/Diagnostic unavailable|LICENSE fallback/);
+  assert.match(view.lines[1]!,/attempts=1.*prior wait active/);
+  assert.match(view.lines[2]!,/attempts=0.*prior wait active/);
+  assert.match(view.lines[3]!,/attempts=2.*Returned/);
+  assert.match(view.lines[4]!,/http_error.*attempts=0.*prior wait active/);
+  assert.match(f.wire()[2]!,/prior wait active/);
+});

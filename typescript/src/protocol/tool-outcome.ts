@@ -68,6 +68,12 @@ function count(n: unknown): n is number {
   return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 }
 
+export const overviewNotice = "Repository overview only. For a specific document, ask for its exact public URL or text.";
+export function licenseNotice(status: number, rateLimited: boolean): string {
+  return "GitHub API HTTP " + status + (rateLimited ? " (rate limited)" : "") +
+    "; retrieved the repository's default-branch LICENSE instead.";
+}
+
 const retries = ["connection reset", "timeout", "HTTP 502", "HTTP 503", "HTTP 504", "HTTP 429"] as const;
 export type ReadEvidence = {
   attempts: number;
@@ -76,6 +82,7 @@ export type ReadEvidence = {
   retry?: typeof retries[number];
   fallback?: 403 | 429;
   waitSeconds?: number;
+  deferred?: true;
 };
 
 // Only these typed fields may reach model diagnostics and replay. Missing
@@ -84,24 +91,46 @@ export function readSummary(result: ToolResult) {
   const receipt = (result.details as JsonObject | undefined)?.webRead;
   if (receipt === undefined || result.toolName !== "web_fetch" || !result.outcome) return;
   requireOutput(receipt && typeof receipt === "object" && !Array.isArray(receipt));
-  const {attempts, sent, retry, redirects, fallback, waitSeconds} = receipt as ReadEvidence;
-  requireOutput(Object.keys(receipt).every(k=>["attempts","sent","retry","redirects","fallback","waitSeconds"].includes(k))
+  const {attempts, sent, retry, redirects, fallback, waitSeconds, deferred} = receipt as ReadEvidence;
+  const outcome = result.outcome;
+  const upstream = outcome.kind === "failure" && outcome.category === "upstream";
+  requireOutput(Object.keys(receipt).every(k=>["attempts","sent","retry","redirects","fallback","waitSeconds","deferred"].includes(k))
     && count(attempts) && attempts <= 3 && (attempts > 0 || result.isError)
     && (attempts !== 3 || !!retry && !!fallback)
     && (retry === undefined || attempts >= 2 && retries.includes(retry))
-    && (fallback === undefined || (fallback === 403 || fallback === 429) && attempts === (retry ? 3 : 2))
-    && (redirects === undefined || count(redirects) && redirects > 0 && redirects <= 6)
+    && (fallback === undefined || retry !== "HTTP 429" && (fallback === 403 || fallback === 429) && attempts === (retry ? 3 : 2))
+    && (redirects === undefined || !fallback && count(redirects) && redirects > 0 && redirects <= 6)
+    && (deferred === undefined || deferred === true && !!waitSeconds && !fallback)
+    && (attempts !== 0 || outcome.kind === "failure" &&
+        (deferred || ["cancelled","permission_denied","transport_timeout"].includes(outcome.code)))
     && (sent === undefined || count(sent) && (result.isError || sent > 0) && sent >= (redirects ?? 0) && sent <= attempts + (redirects ?? 0))
-    && (waitSeconds === undefined || result.isError && count(waitSeconds)));
+    && (waitSeconds === undefined || upstream && count(waitSeconds) && waitSeconds > 0)
+    && outcome.effect === "none");
+  const compound = attempts === 2 && !retry && !fallback;
+  requireOutput(!compound || !redirects && !deferred);
+  if (sent !== undefined) {
+    // HTTP statuses require an origin GET. Connection failure and timeout
+    // can occur before a send. Holding an existing wait sends no final GET.
+    const prior = Number(!!retry?.startsWith("HTTP ")) + Number(!!fallback || compound) + (redirects ?? 0);
+    const final = Number(outcome.kind === "success" || upstream && !deferred);
+    const beforeWait = Number(!!deferred && !redirects && attempts > 0);
+    requireOutput(sent >= prior + final + beforeWait);
+  }
   if (result.outcome.kind === "success") {
     const block = result.content[0];
     requireOutput(result.outcome.data.kind === "web_fetch" && block?.type === "text");
     const page = JSON.parse(block.text);
     requireOutput(page.retry === retry && page.attempts === (retry ? attempts : undefined));
+    const license = /^https:\/\/api\.github\.com\/repos\/([^/?#]+\/[^/?#]+)\/license$/.exec(page.requestedUrl);
+    if (fallback !== undefined) {
+      requireOutput(license && page.source === "https://raw.githubusercontent.com/" + license[1] + "/HEAD/LICENSE"
+        && [true,false].some(limited=>page.notice === licenseNotice(fallback, limited)));
+    } else requireOutput(page.notice === undefined || page.notice === overviewNotice);
+    requireOutput(compound === (page.notice === overviewNotice));
   }
   const text = ["attempts=" + attempts, sent !== undefined && "GETs=" + sent,
     retry && "retry after " + retry, fallback && "LICENSE fallback after HTTP " + fallback,
-    redirects && "redirects=" + redirects, waitSeconds !== undefined && "wait at least " + waitSeconds + "s"]
+    redirects && "redirects=" + redirects, deferred && "prior wait active", waitSeconds !== undefined && "wait at least " + waitSeconds + "s"]
     .filter(Boolean).join(" · ");
   return {text, waitSeconds};
 }
