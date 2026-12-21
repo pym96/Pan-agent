@@ -334,7 +334,7 @@ function vpnFixture(t: import("node:test").TestContext) {
   const original = {platform:process.platform, connect:net.connect, secure:tls.connect, get:http.get, exec:childProcess.execFile};
   const platform = (value:string)=>Object.defineProperty(process,"platform",{value});
   const calls = {route:[] as string[], dial:[] as string[], tls:[] as string[], get:[] as string[]};
-  const state = {mode:mode(),settings:disabled, ips:[vpnIP,"198.18.0.5"], peer:vpnIP, port:443, authorized:true,
+  const state = {mode:mode(),settings:disabled,settingsWarning:"", ips:[vpnIP,"198.18.0.5"], peer:vpnIP, port:443, authorized:true,
     route:async (_s:AbortSignal)=>networkRoute, status:[200], redirect:vpnDoc, stderr:""};
   platform("darwin");
   childProcess.execFile = Object.assign(()=>assert.fail(),{[promisify.custom]:async (file:string,args:string[],options:import("node:child_process").ExecFileOptions)=>{
@@ -343,7 +343,7 @@ function vpnFixture(t: import("node:test").TestContext) {
     assert.ok(options.timeout && options.timeout<=1500 && options.maxBuffer && options.maxBuffer<=65536 && !options.shell);
     if(file==="/usr/sbin/scutil") {
       assert.deepEqual(args,["--proxy"]);
-      return {stdout:state.settings,stderr:""};
+      return {stdout:state.settings,stderr:state.settingsWarning};
     }
     calls.route.push(file);
     assert.equal(file,"/sbin/route");
@@ -507,5 +507,56 @@ test("LIFE1 delayed route checks share the invocation deadline and cannot dial a
   await flush();
   assert.equal(calls.route.length,2);
   assert.deepEqual(calls.dial,[]);
+  assert.deepEqual(calls.get,[]);
+});
+
+test("DENY1 scutil warnings preserve proxy CONNECT and bypass but never authorize synthetic routing",async t=>{
+  const {state,calls,read}=vpnFixture(t);
+  const connects:string[]=[];
+  const proxy=createServer();
+  proxy.on("connect",(req,socket)=>{
+    connects.push(req.url!);
+    socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
+  });
+  proxy.listen(0,"127.0.0.1");
+  await once(proxy,"listening");
+  t.after(()=>new Promise<void>(done=>proxy.close(()=>done())));
+  const port=(proxy.address() as net.AddressInfo).port;
+  const settings=`<dictionary> {
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : ${port}
+}
+`;
+  const publicIP="140.82.114.4";
+  net.connect=((options:net.TcpNetConnectOpts):net.Socket=>{
+    calls.dial.push(options.host!+":"+options.port);
+    throw Error("stopped before direct connection");
+  }) as typeof net.connect;
+  syncBuiltinESMExports();
+  for(const warning of ["","warning\n"]){
+    state.settingsWarning=warning;
+    state.settings=settings;
+    state.ips=[publicIP];
+    connects.length=0;calls.dial.length=0;
+    assert.equal((await read()).failure?.code,"proxy_failed");
+    assert.deepEqual(connects,[publicIP+":443"]);
+    assert.deepEqual(calls.dial,[]);
+    state.settings=settings.replace("}","  ExceptionsList : <array> {\n    0 : *.githubusercontent.com\n  }\n}");
+    assert.equal((await read()).failure?.code,"transport_error");
+    assert.deepEqual(calls.dial,[publicIP+":443"]);
+    assert.deepEqual(connects,[publicIP+":443"]);
+    state.ips=[vpnIP];
+    assert.equal((await read()).failure?.code,"synthetic_dns");
+    assert.deepEqual(calls.dial,[publicIP+":443"]);
+    assert.deepEqual(connects,[publicIP+":443"]);
+  }
+  state.settings=disabled;
+  state.settingsWarning="warning\n";
+  connects.length=0;calls.dial.length=0;
+  assert.equal((await read()).failure?.code,"synthetic_dns");
+  assert.deepEqual(calls.dial,[]);
+  assert.deepEqual(connects,[]);
+  assert.deepEqual(calls.route,[]);
   assert.deepEqual(calls.get,[]);
 });

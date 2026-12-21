@@ -81,8 +81,10 @@ export async function discoverSystemProxy(signal?: AbortSignal): Promise<SystemP
     const {stdout, stderr} = await promisify(execFile)("/usr/sbin/scutil", ["--proxy"], {
       signal, env: {LC_ALL: "C"}, cwd: "/", timeout: 1500, killSignal: "SIGKILL", maxBuffer: 65536, encoding: "utf8",
     });
-    if (stderr) return unsupported("macOS system proxy settings unavailable");
-    return parseSystemProxy(stdout);
+    const settings = parseSystemProxy(stdout);
+    // Diagnostics withhold tunnel permission. Keep any configured proxy
+    // and its bypass rules so a warning cannot cause a direct dial.
+    return stderr && settings.proxiesDisabled ? unsupported("macOS system proxy settings unavailable") : settings;
   } catch { signal?.throwIfAborted(); return unsupported("macOS system proxy settings unavailable"); }
 }
 
