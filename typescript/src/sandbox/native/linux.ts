@@ -1,4 +1,5 @@
 /** Opt-in offline Linux execution. Only the trusted supervisor sees the backing project. */
+import { nativeProtectedComponent, linuxMountpoints } from "../../runtime/native-paths.ts";
 import {bundledNpmRoot, npmRuntimeEntries} from "./npm.ts";
 import { NativeNetwork, fetchClient, checkGateway } from "./network.ts";
 import { spawnSync } from "node:child_process";
@@ -78,39 +79,8 @@ const inside = (root: string, path: string) => {
 };
 const overlaps = (left: string, right: string) =>
   inside(left, right) || inside(right, left);
-const deniedNames = new Set([
-  ".git",
-  ".ssh",
-  ".pan-agent",
-  ".npmrc",
-  ".env",
-  "id_rsa",
-  "id_ed25519",
-]);
-function reserved(name: string): boolean {
-  const lower = name.toLowerCase();
-  return (
-    deniedNames.has(lower) ||
-    lower.startsWith(".env.") ||
-    lower.endsWith(".pem") ||
-    lower.endsWith(".key")
-  );
-}
 function deny(reason: string): never {
   throw new AuthorizationFailure("native_sandbox_" + reason);
-}
-
-function mountpoints(): string[] {
-  return readFileSync("/proc/self/mountinfo", "utf8")
-    .trimEnd()
-    .split("\n")
-    .map((line) =>
-      line
-        .split(" ")[4]!
-        .replace(/\\([0-7]{3})/g, (_, octal: string) =>
-          String.fromCharCode(parseInt(octal, 8)),
-        ),
-    );
 }
 
 // Existing components must have their literal spelling on disk, with no alias traversal.
@@ -305,10 +275,10 @@ export class NativeLinuxSandbox {
   private assertFile(path: string): void {
     if (!this.prefix || this.cancelled) deny("unavailable");
     if (!inside(this.workspace, path)) deny("outside_workspace");
-    if (relative(this.workspace, path).split(sep).some(reserved))
+    if (relative(this.workspace, path).split(sep).some(nativeProtectedComponent))
       deny("protected_path");
     if (
-      mountpoints().some(
+      linuxMountpoints().some(
         (mount) =>
           mount !== this.workspace &&
           inside(this.workspace, mount) &&
@@ -331,7 +301,7 @@ export class NativeLinuxSandbox {
     const roots = compileLinuxProtectedPaths(
       this.workspace,
       this.configuredRoots,
-      mountpoints(),
+      linuxMountpoints(),
     );
     this.options.credentialGrant?.start(this.workspace);
     this.admittedRoots = roots.host;
@@ -348,7 +318,7 @@ export class NativeLinuxSandbox {
     const state = lstatSync(this.stateRoot);
     if (state.uid !== process.getuid?.() || (state.mode & 0o077) !== 0)
       throw Error("native_sandbox_state_requires_private_owned_directory");
-    if (this.workspace.split(sep).some(reserved))
+    if (this.workspace.split(sep).some(nativeProtectedComponent))
       throw Error("native_sandbox_protected_workspace");
     const node = realpathSync(process.execPath);
     let helper: string;

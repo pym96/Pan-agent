@@ -1,4 +1,5 @@
 /** Offline macOS boundary. No shell text analysis and no implicit host fallback. */
+import {nativeProtectedComponent} from '../../runtime/native-paths.ts';
 import type {SessionTask} from '../../config/permissions.ts';
 import {bundledNpmRoot, npmRuntimeEntries} from './npm.ts';
 import type {WorkspaceGrant} from '../../config/workspace-trust.ts';
@@ -96,7 +97,7 @@ export class NativeMacSandbox {
   if(!this.profile||this.cancelled)policyError('unavailable');
   if(!inside(this.workspace,path))policyError('outside_workspace');
   const names=relative(this.workspace,path).split(sep);
-  if(names.some(n=>RESERVED.includes(n.toLowerCase())||/^\.env($|\.)/i.test(n)||/\.(pem|key)$/i.test(n)||/^id_(rsa|ed25519)$/i.test(n)))policyError('protected_path');
+  if(names.some(nativeProtectedComponent))policyError('protected_path');
   const assessment=new PathAssessment(this.workspace,path,this.protectedRoots);
   if(assessment.reason&&assessment.reason!=='resource_equivalence_uncertain')policyError('protected_path');
   // AuthorizedFile performs no-follow/hardlink/identity rechecks at each effect.

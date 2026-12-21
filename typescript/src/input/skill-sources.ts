@@ -1,6 +1,7 @@
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
+import { nativeProtectedComponent, linuxMountpoints } from "../runtime/native-paths.ts";
 import { attachmentHash, skillName, type AttachmentSnapshot } from "./task-envelope.ts";
 
 export interface SkillPolicy {
@@ -34,25 +35,32 @@ async function directory(path:string) {
 }
 
 async function protectedRoots(workspace:string, policy:SkillPolicy) {
+ ensure(!policy.denyRead);
  const paths=policy.protectedPaths??[];
  ensure(paths.length<=64);
- return Promise.all(paths.map(async path=>{
+ const configured=await Promise.all(paths.map(async path=>{
   const absolute=resolve(workspace,path);
   // Match configured paths by canonical ancestry. Unknown anchors deny discovery.
   ensure((await realpath(absolute))===absolute);
   return absolute;
  }));
+ // A bind mount can redirect a subtree without changing its resolved spelling.
+ const mounts=process.platform==="linux"?linuxMountpoints():[];
+ return {configured,mounts};
+}
+type Protections=Awaited<ReturnType<typeof protectedRoots>>;
+
+function permitted(base:string,path:string,{configured,mounts}:Protections) {
+ ensure(!path.split(sep).some(nativeProtectedComponent));
+ const covers=(root:string)=>path===root || path.startsWith(root.endsWith(sep)?root:root+sep);
+ ensure(!configured.some(covers));
+ ensure(!mounts.some(mount=>mount.startsWith(base+sep) && covers(mount)));
 }
 
-function permitted(path:string, protectedPaths:readonly string[]) {
- ensure(!/(?:^|\/)(?:\.git|\.ssh|\.pan-agent|\.env(?:\.[^/]*)?|\.npmrc)(?:\/|$)/i.test(path));
- ensure(!protectedPaths.some(root=>path===root || path.startsWith(root.endsWith(sep)?root:root+sep)));
-}
-
-async function rootIdentity(base:string,kind:string,protectedPaths:readonly string[]){
+async function rootIdentity(base:string,kind:string,protectedPaths:Protections){
  ensure(isAbsolute(base) && resolve(base)===base && base!==sep);
  const root=join(base,kind,"skills");
- permitted(root,protectedPaths);
+ permitted(base,root,protectedPaths);
  const anchor=await directory(base);
  ensure(await realpath(base)===base);
  const parent=await directory(join(base,kind));
@@ -62,10 +70,10 @@ async function rootIdentity(base:string,kind:string,protectedPaths:readonly stri
 }
 
 async function candidate(workspace:string,policy:SkillPolicy,base:string,kind:string,scope:string,
- root:{root:string;key:string},name:string,protectedPaths:readonly string[]):Promise<SkillSource>{
+ root:{root:string;key:string},name:string,protectedPaths:Protections):Promise<SkillSource>{
  const folder=join(root.root,name), path=join(folder,"SKILL.md");
- async function inspect(paths:readonly string[]){
-  permitted(path,paths);
+ async function inspect(paths:Protections){
+  permitted(base,path,paths);
   const dir=await directory(folder);
   const info=await lstat(path,{bigint:true});
   ensure(info.isFile() && info.ino>0n && info.nlink===1n && !!(info.mode & 0o444n)
@@ -109,7 +117,6 @@ export async function discoverSkills(workspace:string,policy:SkillPolicy,signal:
  const entries:SkillSource[]=[];
  const roots=new Set<string>();
  let limited=false;
- if(policy.denyRead)return {entries,limited:true};
  const paths=await protectedRoots(workspace,policy).catch(()=>undefined);
  if(!paths)return {entries,limited:true};
  for(const [base,kind,scope] of [[workspace,".agents","workspace"],[policy.home,".agents","user-agents"],[policy.home,".codex","user-codex"]] as const){

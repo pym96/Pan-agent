@@ -1,12 +1,12 @@
 # Task input preparation
 
-[attachments.ts](attachments.ts) validates the aggregate byte policy, discovers eligible names and captures one explicitly selected immutable UTF-8 snapshot. [task-envelope.ts](task-envelope.ts) validates/encodes/decodes the versioned task string without filesystem access. Dependencies are only this module and Node builtins.
+[attachments.ts](attachments.ts) validates the aggregate byte policy, discovers eligible names and captures one explicitly selected immutable UTF-8 snapshot. [task-envelope.ts](task-envelope.ts) validates/encodes/decodes the versioned task string without filesystem access. The original attachment codec and picker depend only on this module and Node builtins.
 
 [Design and contract](../../../docs/design/native-file-input.md) specify keys, byte-policy provenance, exact encoding and boundaries. Input preparation occurs above the unchanged session task-string seam; it does not change tool authority, Runtime or durable schemas.
 
 ## Scoped skill sources
 
-[skill-sources.ts](skill-sources.ts) lists metadata for exactly three roots, in workspace, user-agents, user-codex order. Each root uses ASCII name order. It accepts one immediate directory level, an ASCII alphanumeric initial followed by letters, digits, underscores or hyphens, and a regular, singly linked `SKILL.md`. Canonical absolute anchors and their fixed descendants must resolve as spelled. Protected-path uncertainty and a configured read denial fail closed. Duplicate directory identities are listed once. The catalog reads no front matter or document bodies.
+[skill-sources.ts](skill-sources.ts) lists metadata for exactly three roots, in workspace, user-agents, user-codex order. Each root uses ASCII name order. It accepts one immediate directory level, an ASCII alphanumeric initial followed by letters, digits, underscores or hyphens, and a regular, singly linked `SKILL.md`. Canonical absolute anchors and their fixed descendants must resolve as spelled. Discovery, selection and final confirmation apply the [native protected-component policy](../runtime/native-paths.ts) to the entire path, including case variants of `id_rsa`, `id_ed25519`, `.key` and `.pem` names. Linux excludes nested mounts beneath each workspace or user anchor. Protected-path uncertainty and a configured read denial fail closed. Duplicate directory identities are listed once. The catalog reads no front matter or document bodies.
 
 The following budgets bound work and review size for interactive use.
 

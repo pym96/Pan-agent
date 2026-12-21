@@ -4,6 +4,7 @@ Runtime consumes protocol contracts and memory; it does not import concrete Prov
 
 - [`session.ts`](session.ts): task admission and memory binding.
 - [`repository-overview.ts`](repository-overview.ts) recognizes public GitHub overview turns and formats bounded source text before admission to the coding kernel.
+- [`native-paths.ts`](native-paths.ts) supplies the protected-component predicate for macOS and Linux host file checks and the skill catalog, plus Linux mount metadata.
 - [`authorization.ts`](authorization.ts): #49 session-owned approval, identity binding, same/different/unknown protected-path policy, read-only evidence/revalidation and Shell trust/revocation; see [ADR-0018](../../../docs/adr/0018-operation-scoped-authorization.md).
 - [`agent-kernel.ts`](agent-kernel.ts): Kernel contract, observations and limits.
 - [`native-kernel.ts`](native-kernel.ts): existing iterative model/tool execution.

@@ -291,3 +291,33 @@ test("SAFE1 named sources cannot grant local tools or add destinations even insi
  assert.doesNotMatch(faux.state.requests[0]!.context.systemPrompt,/bad\.example/);
  assert.match(ui.entries.find(e=>e.status==="Comparison")!.text,/Partial evidence.*Web fetch failed/);
 });
+
+test("SAFE1 native protected components exclude candidates in all three scopes",async t=>{
+ const {workspace,home,add}=await fixture(t);
+ const signal=new AbortController().signal;
+ for(const [base,kind] of [[workspace,".agents"],[home,".agents"],[home,".codex"]] as const){
+  await add("id_rsa","reserved key path",base,kind);
+  await add("ID_ED25519","reserved key path",base,kind);
+  await add("key-guide","ordinary text",base,kind);
+ }
+ const policy={home,denyRead:false};
+ const {entries}=await discoverSkills(workspace,policy,signal);
+ assert.deepEqual(entries.map(e=>e.label),["workspace/key-guide","user-agents/key-guide","user-agents/write-a-skill","user-agents/writing-great-skills","user-codex/key-guide"]);
+ for(const source of entries.filter(e=>e.name==="key-guide")){
+  assert.equal((await source.capture(64,signal)).text,"ordinary text");
+ }
+ policy.denyRead=true;
+ for(const source of entries){
+  assert.equal(await source.current(),false);
+  await assert.rejects(source.capture(64,signal));
+ }
+});
+test("SAFE1 native protection applies to catalog ancestors as well as leaf names",async t=>{
+ const {root,add}=await fixture(t);
+ for(const component of ["ID_RsA","id_ED25519","test.PEM","private.Key",".Env.local",".SSH",".git",".npmrc",".pan-agent"]){
+  const base=join(root,component,"project");
+  await add("ordinary","in protected tree",base);
+  const {entries}=await discoverSkills(base,{home:base},new AbortController().signal);
+  assert.deepEqual(entries,[],component);
+ }
+});
