@@ -83,7 +83,7 @@ export type ReadEvidence = {
   retry?: typeof retries[number];
   fallback?: 403 | 429;
   readme?: {
-    raw:string; status:number; metadata:boolean; held?:true; apiWait?:number;
+    raw:string; requestedUrl:string; offset:number; status:number; metadata:boolean; held?:true; apiWait?:number;
     failure?:ToolErrorCode | "prior" | "skipped";
   };
   waitSeconds?: number;
@@ -91,20 +91,25 @@ export type ReadEvidence = {
 };
 
 type ReadmeRecovery = NonNullable<ReadEvidence["readme"]>;
-export function readmeNotice(r:ReadmeRecovery) {
+export function readmeNotice(r:ReadmeRecovery, delivered = true) {
   const reason = "GitHub API HTTP " + r.status + (r.held ? " prior wait" : " rate limit");
   const source = r.failure === "prior" ? "Use earlier raw README" : r.failure ?
     "Raw README unavailable (" + r.failure + ")" : "Using default-branch README.md";
-  return reason + ". " + source + ". " + (r.metadata ? "Metadata retained." : "Metadata unavailable.") +
+  const metadata = !r.metadata ? "Metadata unavailable." : delivered ? "Metadata retained." : "Metadata not returned.";
+  return reason + ". " + source + ". " + metadata +
     (r.apiWait ? " API wait at least " + r.apiWait + "s." : "");
 }
 
+// A requested URL alone can include empty text or a redirect. Keep proof
+// of actual nonblank source text separate from normal pagination references.
+const rawPageKey = (raw:string, offset:number) => JSON.stringify(["raw",raw,offset]);
+
 // A repository read has two separate outcomes. Metadata may be valid even
 // when the fallback failed. A held target is never an HTTP attempt.
-function readmeSummary(result:ToolResult, receipt:ReadEvidence, r:ReadmeRecovery) {
+function readmeSummary(result:ToolResult, receipt:ReadEvidence, r:ReadmeRecovery, pages?:ReadonlyMap<string,string>) {
   const {attempts,sent,retry,redirects,deferred,waitSeconds} = receipt;
   requireOutput(r && typeof r === "object" && Object.keys(r).every(k=>
-    ["raw","status","metadata","held","apiWait","failure"].includes(k)));
+    ["raw","requestedUrl","offset","status","metadata","held","apiWait","failure"].includes(k)));
   const {raw,status,metadata,held,apiWait,failure} = r;
   const slug = typeof raw === "string" &&
     /^https:\/\/raw\.githubusercontent\.com\/([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?\/[a-zA-Z0-9_.-]{1,100})\/HEAD\/README\.md$/.exec(raw)?.[1];
@@ -126,13 +131,18 @@ function readmeSummary(result:ToolResult, receipt:ReadEvidence, r:ReadmeRecovery
       Number(!!redirects || !failure || upstream && !deferred))
     && result.outcome?.effect==="none");
   const metadataSource = "https://api.github.com/repos/" + slug;
+  const matches = (target:unknown) => target===metadataSource+"/readme" && !metadata ||
+    typeof target==="string" && target.replace(/\/$/,"").replace(/\.git$/i,"")==="https://github.com/"+slug;
+  // Failed reads have no body to establish the source. Require an independent
+  // target binding before projecting their optional diagnostics.
+  const bound = r.requestedUrl !== undefined || r.offset !== undefined;
+  if (bound) requireOutput(matches(r.requestedUrl) && count(r.offset));
+  if (failure==="prior") requireOutput(bound && (!pages || pages.has(rawPageKey(raw,r.offset))));
   if (result.outcome.kind==="success") {
     const block = result.content[0];
     requireOutput(result.outcome.data.kind==="web_fetch" && block?.type==="text");
     const page = JSON.parse(block.text);
-    const root = "https://github.com/" + slug;
-    requireOutput((page.requestedUrl===metadataSource+"/readme" && !metadata ||
-      typeof page.requestedUrl==="string" && page.requestedUrl.replace(/\/$/,"").replace(/\.git$/i,"")===root)
+    requireOutput(matches(page.requestedUrl) && (r.requestedUrl===undefined || r.requestedUrl===page.requestedUrl)
       && page.retry===retry && page.attempts===attempts && page.sent===sent
       && page.notice===readmeNotice(r) && page.source===(failure ? metadataSource : raw)
       && (!failure || metadata && !page.truncated && page.untrustedDocument.includes("Metadata: "+metadataSource))
@@ -141,7 +151,7 @@ function readmeSummary(result:ToolResult, receipt:ReadEvidence, r:ReadmeRecovery
         page.untrustedMetadata.includes("Metadata: "+metadataSource) : page.untrustedMetadata===undefined));
   } else requireOutput(failure && result.outcome.code===(skipped ? "rate_limited" : failure));
   const text = ["attempts="+attempts, sent!==undefined && "GETs="+sent, retry && "retry after "+retry,
-    "README fallback", raw, readmeNotice(r), deferred && "prior wait active",waitSeconds && "wait at least "+waitSeconds+"s"]
+    "README fallback", (bound || !result.isError) && raw, readmeNotice(r,!result.isError), deferred && "prior wait active",waitSeconds && "wait at least "+waitSeconds+"s"]
     .filter(Boolean).join(" · ");
   let degradation = metadata ? "Using raw README" : "Raw README · metadata unavailable";
   if (failure) degradation = !result.isError ? "Metadata only" :
@@ -151,14 +161,14 @@ function readmeSummary(result:ToolResult, receipt:ReadEvidence, r:ReadmeRecovery
 
 // Only these typed fields may reach model diagnostics and replay. Missing
 // receipts are normal in older archives. Reject contradictory new records.
-export function readSummary(result: ToolResult) {
+export function readSummary(result: ToolResult, pages?:ReadonlyMap<string,string>) {
   const receipt = (result.details as JsonObject | undefined)?.webRead;
   if (receipt === undefined || result.toolName !== "web_fetch" || !result.outcome) return;
   requireOutput(receipt && typeof receipt === "object" && !Array.isArray(receipt));
   const evidence = receipt as ReadEvidence;
   if (evidence.readme !== undefined) {
     requireOutput(Object.keys(receipt).every(k=>["attempts","sent","retry","redirects","waitSeconds","deferred","readme"].includes(k)));
-    return readmeSummary(result,evidence,evidence.readme);
+    return readmeSummary(result,evidence,evidence.readme,pages);
   }
   const {attempts, sent, retry, redirects, fallback, waitSeconds, deferred} = evidence;
   const outcome = result.outcome;
@@ -284,6 +294,13 @@ export function toolSuccess(kind: ToolOutputKind, result: ToolResult, args?: Jso
 /** Rebuild reference eligibility from paired v1 successes, including on import. */
 export function validatePageHistory(result: ToolResult, args: JsonObject, references: Map<string, string>): void {
   const data = result.outcome?.kind === "success" ? result.outcome.data : undefined;
+  const recovery = result.toolName === "web_fetch"
+    ? ((result.details as JsonObject | undefined)?.webRead as ReadEvidence | undefined)?.readme : undefined;
+  if (recovery?.requestedUrl !== undefined) {
+    requireOutput(typeof args.url==="string" && new URL(args.url).href===recovery.requestedUrl &&
+      (args.offset ?? 0)===recovery.offset);
+    if (recovery.failure==="prior") requireOutput(references.has(rawPageKey(recovery.raw,recovery.offset)));
+  }
   if (data?.kind !== "web_fetch" && data?.kind !== "page_reference") return;
   const block = result.content[0];
   const offset = args.offset ?? 0;
@@ -292,13 +309,16 @@ export function validatePageHistory(result: ToolResult, args: JsonObject, refere
   const key = JSON.stringify([url, offset]);
   if (data.kind === "page_reference") requireOutput(references.get(key) === block.text);
   else {
-    requireOutput(JSON.parse(block.text).requestedUrl === url);
-    references.set(key, pageReferenceText(url, offset, data.nextOffset, data.truncated));
-    const recovery = ((result.details as JsonObject | undefined)?.webRead as ReadEvidence | undefined)?.readme;
+    const page = JSON.parse(block.text);
+    requireOutput(page.requestedUrl === url);
     if (recovery && !recovery.failure) {
       readSummary(result); // validate source provenance before indexing the raw alias
       references.set(JSON.stringify([recovery.raw,offset]), pageReferenceText(recovery.raw,offset,data.nextOffset,false));
+      references.set(rawPageKey(recovery.raw,offset),result.toolCallId);
+    } else if (page.source===url && url.startsWith("https://raw.githubusercontent.com/") && page.untrustedDocument.trim()) {
+      references.set(rawPageKey(url,offset),result.toolCallId);
     }
+    references.set(key, pageReferenceText(url, offset, data.nextOffset, data.truncated));
   }
 }
 

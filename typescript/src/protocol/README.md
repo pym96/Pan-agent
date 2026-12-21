@@ -28,7 +28,7 @@ Failures carry a stable code, category, safe explanation, effect and recovery ac
 
 Kimi and DeepSeek get compact failure guidance for the matching call. A nonzero Bash exit can also include the existing public command result as quoted untrusted data. To retain both the leading diagnostic and final status on long failures, it includes the first and last 2,048 UTF-16 units. Authorization evidence, full diagnostics and effect receipts stay in the local trace. Content already intended for the model, including file text and command output, still requires care with sensitive data.
 
-A `webRead.readme` receipt records the fixed raw target, API status, whether the API was held, the wait and the metadata and raw outcomes. A partial metadata response names the API source. On raw success any separately retained metadata is `untrustedMetadata`. The body, source, notice, attempts and observed sends must agree before replay can index an alternate raw page. `repeated_read` settles a skipped public read with zero attempts and zero sends.
+A `webRead.readme` receipt records the queryless request URL and offset, the fixed raw target, API status, whether the API was held, the wait and the metadata and raw outcomes. A partial metadata response names the API source. On raw success any separately retained metadata is `untrustedMetadata`. The body, source, notice, attempts and observed sends must agree before replay can index an alternate raw page. Reuse guidance requires earlier nonblank source text at the same raw URL and offset. Old failure records without a request binding provide no raw address. `repeated_read` settles a skipped public read with zero attempts and zero sends.
 
 ### Repeated reads
 

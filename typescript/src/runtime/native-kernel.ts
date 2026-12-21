@@ -163,7 +163,7 @@ export class NativeKernel implements AgentKernel {
             messages: structuredClone(this.messages), ...counts(), usage: structuredClone(usage), next,
         });
         const recovery = request.toolNames?.includes("web_fetch") ? taskRecovery(controller.signal) : undefined;
-        let blocked = false;
+        let blocked = false, progress = false, waitingForProgress = false;
         const settle = async (call: ToolCall, reused?: ToolResultMessage) => {
             if (!reused) {
                 await request.onObservation({type:"tool.started",runId:request.runId,toolCallId:call.id,toolName:call.name,arguments:call.name === "web_fetch" ? {url:"[see settled source]"} : call.arguments});
@@ -176,7 +176,7 @@ export class NativeKernel implements AgentKernel {
             const result = reused ?? (skip ? {...this.errorResult(call,"repeated_read"),details:{webRead:{attempts:0,sent:0}}}
                 : await this.executeTool(call, controller.signal, tools));
             if (skip) blocked = true;
-            else if (recovery?.settled(call,result)) blocked = false;
+            else if (recovery?.settled(call,result)) progress = true;
             await this.checkpoint?.settled?.(result);
             this.messages.push(result);
             if (!reused) {
@@ -291,8 +291,7 @@ export class NativeKernel implements AgentKernel {
 				}
 				
 
-                const finalChance = blocked;
-                blocked = false;
+                blocked = progress = false;
                 if (calls.length === 1 && this.checkpoint?.pending) await this.checkpoint.pending(await snapshot("pending_tool"));
                 for (const call of calls) {
                     if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
@@ -301,10 +300,13 @@ export class NativeKernel implements AgentKernel {
                     if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
                 }
                 await admission.settle(toolTicket);
-                if (finalChance && blocked) {
+                // Judge a whole batch. Any new page deserves a model turn,
+                // even if a later call stalled. Denials never reset the guard.
+                if (progress) waitingForProgress = false;
+                else if (blocked && waitingForProgress) {
                     finalText = "Stopped repeated reads. Use the earlier evidence or supply the missing source.";
                     return terminal("incomplete","no_read_progress");
-                }
+                } else if (blocked) waitingForProgress = true;
                 if (this.checkpoint && this.adapter.checkpoint) await this.checkpoint.commit(await snapshot("model_exchange"));
 			}
 		} catch (error) {

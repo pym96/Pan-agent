@@ -155,7 +155,7 @@ function inspect(call: Call, event: Record<string,unknown>, pages: Map<string,st
    validateToolOutcome(result,call.args);
    if(event.pageOffset!==undefined && (outcome?.kind!=='success'||outcome.data.kind!=='web_fetch'))throw Error();
    if(!consistent(call,event.runId,result))throw Error();
-   call.readSummary=readSummary(result);
+   call.readSummary=readSummary(result,pages);
    if(outcome?.kind==='success' && outcome.data.kind==='read' && text?.trim() && typeof call.args?.path==='string'){
     call.localTextFrom=call.args.path.replace(/^\.\//,'');
    }

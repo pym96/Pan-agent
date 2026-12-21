@@ -640,3 +640,85 @@ test("FALL1 literal comparison permits no implicit fallback, redirect or model-c
     assert.deepEqual(f.causes(),[source===api?"rate_limited":source===url?"web_fetch":"destination_denied","scope_denied"]);
   }
 });
+
+for(const raw of ["missing","available"]) {
+  test("PROGRESS1 repair: alternating skipped reads and denied tools, "+raw,async t=>{
+    const shell:Call=["bash",{command:"sleep 20"}];
+    const f=await fixture(t,"deepseek",[[fetch()],[fetch()],[fetch()],
+      ...Array.from({length:32},()=>[[shell],[fetch()]]).flat(),[]]);
+    let sends=0;
+    const web=createWebFetch({mode:()=>mode,githubProxy:false,
+      repository:async()=>{sends++;throw new UpstreamHttpError(403,true,undefined,60000);},
+      document:async source=>{
+        sends++;
+        if(raw==="missing")throw new UpstreamHttpError(404);
+        return {text:"prior page",finalUrl:source.href};
+      }});
+    const run=await f.start([web]).runTask(url+" 我自己的skills有没有体现写作哲学呢");
+    assert.equal(run.reason,"no_read_progress");
+    assert.ok(run.modelCalls<10);
+    assert.equal(run.toolCalls,f.events.length);
+    assert.equal(sends,2);
+    assert.ok(f.causes().includes("tool_unavailable") && f.causes().includes("repeated_read"));
+  });
+}
+
+test("PROGRESS1 repair: useful pages at either end of a mixed batch reach the next exchange",async t=>{
+  const batches=Array.from({length:5},(_,i)=>[fetch("https://docs.example.org/"+i),fetch(),fetch(),fetch()]);
+  batches[2]!.reverse();
+  const f=await fixture(t,"deepseek",[...batches,[]]);
+  const web=createWebFetch({mode:()=>mode,githubProxy:false,
+    repository:async()=>{throw new UpstreamHttpError(403,true,undefined,60000);},
+    document:async source=>{
+      if(source.hostname==="raw.githubusercontent.com")throw new UpstreamHttpError(404);
+      return {text:"page "+source.pathname,finalUrl:source.href};
+    }});
+  const run=await f.start([web]).runTask(url+" 我自己的skills有没有体现写作哲学呢");
+  assert.equal(run.status,"completed",run.reason);
+  assert.equal(run.toolCalls,20);
+  const results=f.wire();
+  for(let i=0;i<5;i++)assert.ok(results.some(text=>text.includes("page /"+i)));
+});
+
+test("OBS1 repair: malformed prior, offset and source cannot supply instructions",async t=>{
+  const f=await fixture(t,"deepseek",[[fetch(),fetch()],[]]);
+  const web=createWebFetch({mode:()=>mode,githubProxy:false,
+    repository:async()=>{throw new UpstreamHttpError(403,true,undefined,60000);},
+    document:async()=>{throw new UpstreamHttpError(404);}});
+  const run=await f.start([web]).runTask(url+" 我自己的skills有没有体现写作哲学呢");
+  const records=await f.store.readArchive(run.runId);
+  const events=records.filter(r=>r.type==="tool.settled");
+  assert.doesNotMatch(ToolActivity.replay(records,run.runId).lines[1]!,/Diagnostic unavailable/);
+  const other="https://raw.githubusercontent.com/other/name/HEAD/README.md";
+  for(const [index,patch] of [[1,{failure:"prior"}],[1,{raw:other}],[0,{raw:other}]] as const){
+    const event=events[index]!,d=event.details as JsonObject,receipt=d.webRead as JsonObject;
+    const readme={...receipt.readme as JsonObject,...patch};
+    const altered=records.map(r=>r===event?{...r,details:{...d,webRead:{...receipt,readme}}}:r);
+    const view=ToolActivity.replay(altered,run.runId);
+    assert.match(view.lines[index]!,/Diagnostic unavailable/);
+    assert.doesNotMatch(view.copyLines.join("\n"),/other\/name|earlier raw README/);
+  }
+});
+
+test("OBS1 repair: only a verified raw page at the same offset supports reuse",async t=>{
+  const raw="https://raw.githubusercontent.com/acme/docs/HEAD/README.md";
+  const f=await fixture(t,"deepseek",[[fetch(raw),fetch()],[]]);
+  const web=createWebFetch({mode:()=>mode,githubProxy:false,
+    repository:async()=>{throw new UpstreamHttpError(403,true,undefined,60000);},
+    document:async target=>({text:"raw evidence",finalUrl:target.href})});
+  const run=await f.start([web]).runTask(url+" 我自己的skills有没有体现写作哲学呢");
+  const records=await f.store.readArchive(run.runId);
+  assert.match(ToolActivity.replay(records,run.runId).lines[1]!,/Use earlier raw README/);
+  for(const change of ["blank","offset","source"]){
+    const altered=structuredClone(records);
+    const [first,second]=altered.filter(r=>r.type==="tool.settled");
+    const page=JSON.parse(String(first!.text));
+    if(change==="offset")(second!.details as {webRead:{readme:{offset:number}}}).webRead.readme.offset=12000;
+    if(change==="source")page.source=(first!.details as {source:string}).source="https://docs.example.org/elsewhere";
+    if(change==="blank")page.untrustedDocument=" ";
+    first!.text=JSON.stringify(page);
+    const view=ToolActivity.replay(altered,run.runId);
+    assert.match(view.lines[1]!,/Diagnostic unavailable/);
+    assert.doesNotMatch(view.copyLines.join("\n"),/Use earlier raw README/);
+  }
+});

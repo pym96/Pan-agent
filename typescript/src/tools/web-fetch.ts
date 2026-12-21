@@ -31,7 +31,7 @@ function boundedRepositoryText(input: string, offset: number): DocumentWindow {
 export function createWebFetch(reader: DocumentReader): AgentTool {
   // NativeKernel gives each task its own signal and settles calls serially. Retain
   // progress only. The full result already exists in the model's current context.
-  type Progress = {nextOffset?: number; prefix: boolean; refreshAt?:number};
+  type Progress = {nextOffset?: number; prefix: boolean; refreshAt?:number; sourceText:boolean};
   const pages = new WeakMap<AbortSignal, Map<string, Progress>>();
   // A wrapped executor may reject, replace or corrupt a page after our read.
   // Keep one tentative result per serial task, separate from accepted pages.
@@ -127,6 +127,9 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
           throw new Denied(upstream + "; default-branch LICENSE read failed: " + why);
         }
       };
+      // Keep the already validated portion outside the interruptible raw
+      // operation. Its deadline and the operator's cancellation are distinct.
+      let retained: {source:string; transport:string; text:string} | undefined;
       const readme = async (slug:string, throttle:UpstreamHttpError, metadata?:string) => {
         const raw = "https://raw.githubusercontent.com/" + slug + "/HEAD/README.md";
         if (![403,429].includes(throttle.status) ||
@@ -134,23 +137,25 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
           throw throttle;
         request.check();
         const recovery = {
-          raw, status:throttle.status, metadata:!!metadata,
+          raw, requestedUrl:url.href, offset, status:throttle.status, metadata:!!metadata,
           ...(webRead.deferred ? {held:true as const} : {}),
           ...(webRead.waitSeconds ? {apiWait:webRead.waitSeconds} : {}),
         };
         webRead.readme = recovery;
         delete webRead.waitSeconds;
         delete webRead.deferred;
+        if (metadata && offset === 0)
+          retained = {source:repositoryEndpoint(slug,"metadata"),transport:repositoryTransport(),text:metadata};
         const partial = (failure:ToolErrorCode | "prior" | "skipped") => {
           webRead.readme = {...recovery,failure};
-          if (!metadata || offset !== 0) {
+          if (!retained) {
             failureCode = failure === "prior" || failure === "skipped" ? "rate_limited" : failure;
-            throw new Denied(readmeNotice(webRead.readme));
+            throw new Denied(readmeNotice(webRead.readme,false));
           }
-          return {source:repositoryEndpoint(slug,"metadata"),transport:repositoryTransport(),
-            text:metadata,nextOffset:undefined,notice:readmeNotice(webRead.readme)};
+          return {...retained,notice:readmeNotice(webRead.readme)};
         };
-        if (pages.get(cancelled)?.has(sourceKey(raw))) return partial("prior");
+        const previous = pages.get(cancelled)?.get(sourceKey(raw));
+        if (previous) return partial(previous.sourceText ? "prior" : "skipped");
         if (!request.policy.mayFallback(raw,offset)) return partial("skipped");
         try {
           const doc = await document(new URL(raw),undefined,"readme");
@@ -200,11 +205,9 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
         }
         return document(url);
       };
-      try {
-        signal.throwIfAborted();
-        const prior = pages.get(cancelled)?.get(key);
-        if (prior && request.policy.stillCurrent(prior.refreshAt)) return page(pageReferenceText(url.href, offset, prior.nextOffset, prior.prefix));
-        const result = await request.run(read);
+      const deliver = (result:DocumentWindow & {
+        source:string; transport:string; prefix?:boolean; notice?:string; untrustedMetadata?:string;
+      }, expired = false) => {
         // Only a validated page can advance the task's pagination state.
         try {
           documentUrl(result.source);
@@ -213,27 +216,41 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
             throw Error("invalid_page");
         } catch { return errorResult("web_fetch: invalid document result", "invalid_output"); }
         const text = result.text.replace(/[\p{Cc}\p{Cf}]/gu, char => char === "\n" || char === "\t" ? char : " ");
-        const prefix = "prefix" in result && result.prefix;
+        const prefix = !!result.prefix;
         const truncated = result.nextOffset !== undefined || prefix;
         const content = JSON.stringify({
           requestedUrl: url.href, source: result.source, truncated, nextOffset: result.nextOffset,
           ...(prefix ? {scope:"GitHub README prefix only"} : {}),
-          ...("notice" in result && result.notice ? {notice:result.notice} : {}),
-          ...("untrustedMetadata" in result ? {untrustedMetadata:result.untrustedMetadata} : {}),
+          ...(result.notice ? {notice:result.notice} : {}),
+          untrustedMetadata:result.untrustedMetadata,
           ...(webRead.retry ? {retry:webRead.retry, attempts:webRead.attempts} : {}),
           ...(webRead.readme ? {attempts:webRead.attempts, sent:webRead.sent} : {}),
           untrustedDocument: text,
         });
-        request.check();
+        if (!expired) request.check();
+        cancelled.throwIfAborted();
         return page(content, {source: result.source, transport: result.transport, truncated, webRead},
-          {nextOffset:result.nextOffset, prefix:!!prefix});
+          {nextOffset:result.nextOffset, prefix, sourceText:!!text.trim() &&
+            (url.href===result.source || webRead.readme?.raw===result.source)});
+      };
+      try {
+        signal.throwIfAborted();
+        const prior = pages.get(cancelled)?.get(key);
+        if (prior && request.policy.stillCurrent(prior.refreshAt)) return page(pageReferenceText(url.href, offset, prior.nextOffset, prior.prefix));
+        return deliver(await request.run(read));
       } catch (error) {
         const message = cancelled.aborted ? "cancelled" : signal.aborted ? "timed out" :
           error instanceof Denied || error instanceof ProxyTransportError || error instanceof UpstreamHttpError ? error.message :
           error instanceof TypeError && (error as NodeJS.ErrnoException).code === "ERR_ENCODING_INVALID_ENCODED_DATA" ? "unsupported document encoding" : "public document request failed";
         const code = cancelled.aborted ? "cancelled" : signal.aborted
           ? "transport_timeout" : failureCode ?? publicReadError(error);
-        if (webRead.readme && !webRead.readme.failure) webRead.readme.failure = code;
+        if (webRead.readme && !webRead.readme.failure) {
+          webRead.readme.failure = code;
+          if (signal.aborted && !cancelled.aborted && retained && reader.mode() === mode) {
+            request.policy.failedFallback(webRead.readme.raw,offset);
+            return deliver({...retained,notice:readmeNotice(webRead.readme)},true);
+          }
+        }
         return errorResult("web_fetch: " + message, code);
       }
     },

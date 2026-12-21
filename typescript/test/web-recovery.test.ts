@@ -714,3 +714,41 @@ test("FALL1 a recovered API can replace an alternate without invalidating accept
   assert.match(JSON.stringify((await read(rawReadme,signal)).content),/Already read/);
   assert.deepEqual(calls.get,["api.github.com","raw.githubusercontent.com","api.github.com"]);
 });
+
+test("FALL1 OBS1 repair: only a reader deadline can salvage validated metadata",async t=>{
+  const advance=clock(t);
+  for(const cancel of [false,true]){
+    const caller=new AbortController();
+    const sent:string[]=[];
+    let active!:AbortSignal;
+    const web=createWebFetch({mode,githubProxy:false,
+      repository:async(slug,part,_,observe)=>{
+        sent.push(part);observe?.("send");
+        if(part==="metadata")return Buffer.from(JSON.stringify({full_name:slug,private:false,description:"usable metadata"}));
+        throw new UpstreamHttpError(403,true,undefined,60000);
+      },document:async(source,s,_,observe)=>{
+        active=s;sent.push(source.href);observe?.("send");
+        return new Promise((_,reject)=>s.addEventListener("abort",()=>reject(s.reason)));
+      }});
+    const pending=run(web,root,caller.signal);
+    await advance(0);await advance(14999);
+    assert.equal(active.aborted,false);
+    if(cancel)caller.abort();else await advance(1);
+    const result=await pending;
+    assert.ok(active.aborted);
+    assert.deepEqual(sent,["metadata","readme",rawReadme]);
+    if(cancel){
+      assert.equal(result.failure?.code,"cancelled");
+      assert.doesNotMatch(JSON.stringify(result.content),/usable metadata|Metadata retained/);
+    } else {
+      assert.equal(result.isError,undefined);
+      const block=result.content[0]!;
+      assert.ok(block.type==="text");
+      const body=JSON.parse(block.text);
+      assert.equal(body.source,api);
+      assert.match(body.untrustedDocument,/usable metadata/);
+      assert.match(body.notice,/transport_timeout/);
+      assert.deepEqual([body.attempts,body.sent],[3,3]);
+    }
+  }
+});
