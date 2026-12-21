@@ -7,6 +7,7 @@ import type { RunArchiveStore } from "../memory/run-archive.ts";
 import type { GeneralAgentSession, SessionObservation, TaskRunResult } from "../runtime/session.ts";
 
 export interface TuiOptions {
+ readonly skillPolicy?: import("../input/skill-sources.ts").SkillPolicy;
  readonly reportNotice?:string;
  readonly sessionAuto?:boolean;
  readonly sessionNpmTest?:boolean;

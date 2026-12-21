@@ -1,5 +1,5 @@
 import { basename, resolve } from 'node:path';
-import { decodeAttachedTask } from '../input/task-envelope.ts';
+import { decodeTaskInput } from '../input/task-envelope.ts';
 import type { JsonObject, ToolOutcome, ToolResult } from '../protocol/canonical-protocol.ts';
 import { documentUrl } from '../sandbox/native/network.ts';
 import { toolSuccess, validatePageHistory, validateToolOutcome } from '../protocol/tool-outcome.ts';
@@ -282,7 +282,9 @@ export class ToolActivity {
   if(!scope)return;
   if(this.invalid)return 'Comparison evidence unverified · Check the source records in :details.';
   const files=new Set<string>(), urls=new Set<string>();
-  const snapshots=decodeAttachedTask(task)?.attachments;
+  const decoded=decodeTaskInput(task);
+  const snapshots=decoded?.attachments;
+  const skills=decoded?.version===2 ? decoded.skills : undefined;
   let localAttempts=0,webAttempts=0,localErrors=0,webErrors=0;
   for(const call of this.calls){
    if(call.name==='read'){
@@ -296,16 +298,21 @@ export class ToolActivity {
     if(call.webTextFrom && scope.urls.has(call.webTextFrom))urls.add(call.webTextFrom);
    }
   }
-  const local=snapshots?.filter(s=>s.text.trim()).length??files.size;
-  const total=snapshots?.length??scope.files.size;
+  const recorded=new Set(snapshots?.filter(s=>s.text.trim()).map(s=>s.path));
+  const local=skills ? skills.filter(s=>s.source&&recorded.has(s.source)).length : snapshots ? recorded.size : files.size;
+  const total=skills?.length??snapshots?.length??scope.files.size;
   // Only count distinct requests with nonblank body text. A GitHub license
   // endpoint may be useful, but it cannot fill a different direct URL slot.
   const direct=[...urls].filter(url=>scope.suppliedUrls.has(url)).length;
   const multiple=scope.suppliedUrls.size>1;
-  const missingLocal=local<total, missingWeb=!urls.size || multiple&&direct<scope.suppliedUrls.size;
-  if(!missingLocal&&!missingWeb&&!this.failed&&!this.unverified&&status==='completed')return;
+  const missingLocal=local<total;
+  const missingWeb=scope.suppliedUrls.size>0 && (!urls.size || multiple&&direct<scope.suppliedUrls.size);
+  if(skills && !scope.suppliedUrls.size)return "Skill snapshots "+local+"/"+total+
+    (missingLocal?" · Supply missing skill text.":" · Inspect sources in :details.");
+
+  if(!skills&&!missingLocal&&!missingWeb&&!this.failed&&!this.unverified&&status==='completed')return;
   const missing=(attempts:number,errors:number)=>!attempts?'not attempted':attempts===errors?'failed':'no verified text';
-  const left=snapshots?`${local}/${total} snapshots with text`:local?`Local text ${local}/${total}`:'Local read '+missing(localAttempts,localErrors);
+  const left=skills?`Skill snapshots ${local}/${total}`:snapshots?`${local}/${total} snapshots with text`:local?`Local text ${local}/${total}`:'Local read '+missing(localAttempts,localErrors);
   const right=!urls.size?'Web fetch '+missing(webAttempts,webErrors)
    :multiple?`Web text from ${direct}/${scope.suppliedUrls.size} supplied URLs`+(urls.size>direct?' and related endpoints':'')
    :'Web text received';

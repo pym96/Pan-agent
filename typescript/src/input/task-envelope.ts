@@ -47,3 +47,45 @@ export function decodeAttachedTask(task: string): AttachedTask | undefined {
 		return data;
 	} catch { return undefined; }
 }
+
+// Internal v2 keeps the public v1 codec and historical records byte-for-byte stable.
+// A binding names a request and the selected snapshot, never a host path to reopen.
+export interface SkillBinding {
+ readonly requested: string;
+ readonly source: string | null;
+}
+interface SkillTask extends Omit<AttachedTask,"version"> {
+ readonly version: 2;
+ readonly skills: readonly SkillBinding[];
+}
+export const skillPrefix = "PAN_AGENT_ATTACHED_TASK_V2\n";
+export const skillName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+export const maxSkills = 8;
+
+export function prepareSkillTask(prompt:string, attachments:readonly AttachmentSnapshot[], skills:readonly SkillBinding[]):string {
+ const paths=new Set(attachments.map(a=>a.path));
+ const sources=new Set<string>(), names=new Set<string>();
+ if(!skills.length || skills.length>maxSkills || !attachments.every(validSnapshot) || paths.size!==attachments.length)
+  throw Error("skill_envelope_invalid");
+ for(const {requested,source} of skills){
+  if(typeof requested!=="string" || !skillName.test(requested) || names.has(requested))throw Error("skill_request_invalid");
+  names.add(requested);
+  if(source===null)continue;
+  if(typeof source!=="string" || !/^skills\/(?:workspace|user-agents|user-codex)\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/SKILL\.md$/.test(source)
+    || !paths.has(source) || sources.has(source))throw Error("skill_binding_invalid");
+  sources.add(source);
+ }
+ const body={format:"pan-agent/attached-task", version:2, prompt,
+  skills:skills.map(({requested,source})=>({requested,source})),
+  attachments:attachments.map(({path,sha256,bytes,text})=>({path,sha256,bytes,text}))};
+ return skillPrefix+JSON.stringify({...body,integrity:attachmentHash(JSON.stringify(body))});
+}
+
+export function decodeTaskInput(task:string): AttachedTask | SkillTask | undefined {
+ if(!task.startsWith(skillPrefix))return decodeAttachedTask(task);
+ try {
+  const data=JSON.parse(task.slice(skillPrefix.length)) as SkillTask;
+  if(typeof data.prompt==="string" && Array.isArray(data.attachments) && Array.isArray(data.skills)
+    && prepareSkillTask(data.prompt,data.attachments,data.skills)===task)return data;
+ }catch { /* Plain text is never an authority to re-open a file. */ }
+}

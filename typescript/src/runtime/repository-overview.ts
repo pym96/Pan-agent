@@ -1,9 +1,10 @@
-import { decodeAttachedTask } from "../input/task-envelope.ts";
+import { decodeTaskInput, maxSkills } from "../input/task-envelope.ts";
 import { documentUrl, Denied, DocumentDenied, ProxyTransportError, UpstreamHttpError, validRepository, type RepositoryPart } from "../sandbox/native/network.ts";
 import { EMPTY_USAGE, type KernelRunResult } from "./agent-kernel.ts";
 
 export type RepositoryRead = (slug: string, part: RepositoryPart, signal: AbortSignal) => Promise<Buffer>;
 interface ComparisonScope {
+  readonly skillReview?: true;
   readonly files: ReadonlySet<string>;
   readonly urls: ReadonlySet<string>;
   // Count operator links separately from extra permitted repository endpoints.
@@ -122,6 +123,29 @@ function comparisonFiles(words: string): Set<string> {
   return files;
 }
 
+// A mention can suggest a search, never grant a read. Skip URL tokens,
+// emails, ordinary filenames and explicit references to remote skills.
+export function skillRequests(prompt:string):string[]{
+  if(!prompt.includes("@"))return [];
+  const {links,marked}=referenceSources(prompt);
+  const explicit=/@(?:skill:|(?:\.\/)?\.agents\/skills\/)|skill|技能/i.test(marked);
+  const remote=/\b(?:remote|upstream)\b|远程|远端|\b(?:in|from|of)\s+\0/i.test(marked);
+  const local=/\b(?:local|workspace)\b|本地|工作区/i.test(marked);
+  const compared=comparison.test(marked) && links.length>0;
+  const names=new Set<string>();
+  const tokens=/(?:^|[\s,，、(（"'\x60“‘「]|本地的?|比较|对比|对照|和|与|跟)@(?:(skill:|(?:\.\/)?\.agents\/skills\/))?([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(?:SKILL\.md)?)?(?=$|[\s,;:!?，。；：！？、"'\x60”’)）」]|\.(?:\s|$)|和|与|跟|的)/gu;
+  for(const match of marked.matchAll(tokens)){
+    if(match[1]!=="skill:"){
+      if(!local && remote)continue;
+      if(!match[1] && !explicit && !compared)continue;
+      if(!match[1] && /^(?:README|LICENSE|Makefile)$/i.test(match[2]!))continue;
+    }
+    names.add(match[2]!);
+    if(names.size>maxSkills)break;
+  }
+  return [...names];
+}
+
 // Construct the complete comparison target set before any model or tool runs.
 // Queried URLs and individual document endpoints are literal targets only.
 function comparisonUrls(links: readonly string[], questionMark?: string): Set<string> {
@@ -144,10 +168,18 @@ function comparisonUrls(links: readonly string[], questionMark?: string): Set<st
 }
 
 export function repositoryQuestion(task: string): RepositoryQuestion | undefined {
-  const attached = decodeAttachedTask(task);
+  const attached = decodeTaskInput(task);
   const prompt = (attached?.prompt ?? task).trim();
   const explicit = /^\/repo(?:\s|$)/i.test(prompt);
   const {links,marked} = referenceSources(prompt);
+  if(attached?.version===2){
+    // Review is always read-only, including when every choice was skipped
+    // or the prompt also contains coding verbs. Bodies cannot introduce URLs.
+    try {
+      const suppliedUrls=new Set(links.map(raw=>documentUrl(raw).href));
+      return {modelRead:true,comparison:{skillReview:true,files:new Set(),urls:comparisonUrls(links),suppliedUrls}};
+    } catch { return {problem:usage}; }
+  }
   const githubLink = links.find(raw => /^https?:\/\/[^/?#]*github\.com/i.test(raw));
   const link = githubLink ?? links[0];
   if (!explicit) {
@@ -207,7 +239,7 @@ export function repositoryQuestion(task: string): RepositoryQuestion | undefined
 }
 
 export function licenseSourceHint(task: string): string {
-  task = decodeAttachedTask(task)?.prompt ?? task;
+  task = decodeTaskInput(task)?.prompt ?? task;
   if (!/\blicen[cs]e\b|许可证|許可證|开源协议|授权协议|授權條款/i.test(task)) return "";
   const {links} = referenceSources(task);
   if (links.length !== 1) return "";

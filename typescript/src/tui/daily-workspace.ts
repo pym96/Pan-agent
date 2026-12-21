@@ -1,3 +1,6 @@
+import { homedir } from 'node:os';
+import { SkillReview } from './skill-review.ts';
+import { skillRequests } from '../runtime/repository-overview.ts';
 import { copyOutput } from './copy-output.ts';
 import { credentialGuidance } from './credential-guidance.ts';
 import { markdownRows, paintMarkdown } from './markdown.ts';
@@ -6,11 +9,11 @@ import type { ReadStream, WriteStream } from 'node:tty';
 import { readdir, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { captureAttachment, discoverAttachmentPaths, validateAttachmentLimit } from '../input/attachments.ts';
-import { prepareAttachedTask, decodeAttachedTask, type AttachmentSnapshot } from '../input/task-envelope.ts';
+import { prepareAttachedTask, decodeTaskInput, type AttachmentSnapshot } from '../input/task-envelope.ts';
 import type { SessionObservation, TaskRunResult } from '../runtime/session.ts';
 import type { SessionProgress } from '../runtime/agent-kernel.ts';
 import type { TuiOptions } from './tui.ts';
-import { terminalText, attachWorkspace } from './presentation.ts';
+import { terminalText, attachWorkspace, skillDetails } from './presentation.ts';
 import { DailyEditor, clip, clipCells, wrap, graphemes, width } from './daily-editor.ts';
 import { FramedInput } from './framed-input.ts';
 import { ToolActivity } from './tool-activity.ts';
@@ -18,7 +21,7 @@ import type { InputKey } from './terminal-input.ts';
 import type { ApprovalRequest, ApprovalDecision, ApprovalChoice } from '../runtime/authorization.ts';
 
 type Focus='composer'|'attachments'|'transcript';
-type Entry={role:'You'|'Pan'|'Tool'|'Notice';text:string;status:string};
+type Entry={role:'You'|'Pan'|'Tool'|'Notice';text:string;status:string;bindings?:string[]};
 type FrameRow={text:string;kind?:string;painted?:boolean};
 type Overlay={title:string;lines:string[];offset:number;focus:Focus;assistantText?:string;copyLines?:()=>readonly string[];
  answerLayout?:{source:string;columns:number;rows:string[]}};
@@ -35,6 +38,7 @@ export class DailyWorkspace {
  private readonly activities=new Map<Entry,ToolActivity>();
  private activityEntry?:Entry;
  private task='';
+ private skillReview?:SkillReview;
  private activityView?:ToolActivity;
  private copyReceipt?:{lines:string[];offset:number};
  private lastCopyFile?:string;
@@ -70,7 +74,7 @@ export class DailyWorkspace {
   });
  }
  start():void {this.input.setRawMode(true);this.output.write('\x1b[?2004h\x1b[?25h\r'+this.header()+'\r\n'+this.intro().join('\r\n')+'\r\n');this.input.on('data',this.data);this.input.on('end',this.end);this.output.on('resize',this.resize);this.input.resume();this.draw();}
- dispose():void {this.picker?.abort.abort();this.input.off('data',this.data);this.input.off('end',this.end);this.output.off('resize',this.resize);this.input.setRawMode(this.raw);this.input.pause();this.output.write(this.primaryLine()+this.commitTranscript()+'\x1b[0m\x1b[?2004l\x1b[?25h');if(this.lastCopyFile)this.output.write(`Last copied text file: ${terminalText(this.lastCopyFile)}\n`);this.output.write(`Pan closed · Run ${terminalText(this.runId)} · Archives ${terminalText(this.options.archiveStore?.root??'not configured')}\n`);}
+ dispose():void {this.closeSkills();this.picker?.abort.abort();this.input.off('data',this.data);this.input.off('end',this.end);this.output.off('resize',this.resize);this.input.setRawMode(this.raw);this.input.pause();this.output.write(this.primaryLine()+this.commitTranscript()+'\x1b[0m\x1b[?2004l\x1b[?25h');if(this.lastCopyFile)this.output.write(`Last copied text file: ${terminalText(this.lastCopyFile)}\n`);this.output.write(`Pan closed · Run ${terminalText(this.runId)} · Archives ${terminalText(this.options.archiveStore?.root??'not configured')}\n`);}
  private readonly resize=()=>this.draw();
  exitCode = 0;
  readonly interruptAndExit = () => {
@@ -82,10 +86,10 @@ export class DailyWorkspace {
   if(this.options.executionMode==='trusted-local')this.options.session.stopAcceptingTasks();
   if(this.phase==='running'||this.phase==='cancelling')this.cancel();else this.finish();
  };
- private finish():void {this.phase='closed';this.picker?.abort.abort();this.done();}
+ private finish():void {this.phase='closed';this.closeSkills();this.picker?.abort.abort();this.done();}
  private readonly parser=new FramedInput(event=>{
   if(event.type==='key')this.key(event.text,event.key);
-  else if(event.type==='paste-start'){if(!this.approval&&!this.copyReceipt){this.closePicker(false);this.overlay=undefined;}}
+  else if(event.type==='paste-start'){if(!this.approval&&!this.copyReceipt){this.closeSkills();this.closePicker(false);this.overlay=undefined;}}
   else {if(this.approval||this.copyReceipt)return;this.editor.insert(event.text);this.focus='composer';this.notice='Pasted draft · Not submitted';this.draw();}
  });
  get inputState(){return this.parser.state;}
@@ -125,7 +129,7 @@ export class DailyWorkspace {
  }
  private preview():void {const item=this.selected[this.chip]??this.selected.at(-1);if(!item){this.notice='No attachments selected';this.draw();return;}this.overlay={title:'Snapshot preview · Not submitted',lines:[terminalText(item.path),`${item.bytes} bytes`,`SHA-256 ${item.sha256}`,'Send includes this snapshot as user data and stores it in the Run Archive.',...item.text.split('\n').map(s=>'│ '+terminalText(s))],copyLines:()=>[item.path,`${item.bytes} bytes`,'SHA-256 '+item.sha256,item.text],offset:0,focus:this.focus};this.draw();}
  private remove():void {this.selected.splice(this.chip,1);this.chip=Math.min(this.chip,Math.max(0,this.selected.length-1));if(!this.selected.length)this.focus='composer';this.notice='Not submitted · attachment removed';this.draw();}
- private intro():string[] {return ['Write a task. Ctrl-Y copies output; :help lists commands. @ opens files; Tab attaches; Enter sends.','Provider: '+terminalText(this.options.provider),'Workspace: '+terminalText(this.options.workspace),this.options.executionMode?.startsWith('native-')?`NATIVE ${this.options.executionMode.startsWith('native-linux')?'LINUX':'MACOS'} SANDBOX · shared workspace · ${this.options.executionMode.endsWith('offline')?'offline':'bounded HTTP(S) GET'} · retrieval disabled`:this.options.executionMode==='sandbox'?'DOCKER SANDBOX · offline container · retrieval disabled':'Host-user tools; Ctrl-D revokes this host session and exits.',this.options.executionMode?.startsWith('native-')?'Each task verifies its backend before the model runs. Sensitive/outside files are denied.':'Protected/outside/uncertain files and Shell ask before execution.',...(this.options.reportNotice?[this.options.reportNotice]:[])];}
+ private intro():string[] {return ['Write a task. Ctrl-Y copies output; :help lists commands. Ctrl-K searches skill names. @ opens files; Tab attaches; Enter sends.','Provider: '+terminalText(this.options.provider),'Workspace: '+terminalText(this.options.workspace),this.options.executionMode?.startsWith('native-')?`NATIVE ${this.options.executionMode.startsWith('native-linux')?'LINUX':'MACOS'} SANDBOX · shared workspace · ${this.options.executionMode.endsWith('offline')?'offline':'bounded HTTP(S) GET'} · retrieval disabled`:this.options.executionMode==='sandbox'?'DOCKER SANDBOX · offline container · retrieval disabled':'Host-user tools; Ctrl-D revokes this host session and exits.',this.options.executionMode?.startsWith('native-')?'Each task verifies its backend before the model runs. Sensitive/outside files are denied.':'Protected/outside/uncertain files and Shell ask before execution.',...(this.options.reportNotice?[this.options.reportNotice]:[])];}
  private copyView():void {
   let lines:string[];
   if(this.overlay){
@@ -137,7 +141,7 @@ export class DailyWorkspace {
   }else{
    lines=this.entries.map(entry=>{
     const activity=this.activities.get(entry);
-    const content=activity?[entry.text,...activity.copyLines].join('\n'):entry.text;
+    const content=activity?[entry.text,...activity.copyLines].join('\n'):[entry.text,...(entry.bindings??[])].join('\n');
     return [entry.role+(entry.status?' · '+entry.status:''),content].join('\n');
    });
    if(!lines.length)lines=this.intro();
@@ -157,6 +161,13 @@ export class DailyWorkspace {
    if(this.phase==='running'){this.cancel();return;}
    this.interruptAndExit();return;
   }
+  if(this.skillReview){
+   if(!this.supported()&&!(key.ctrl&&key.name==='g'))return;
+   if(this.barrier&&!(key.ctrl&&key.name==='g'))return;
+   if(enter||key.name==='tab'||key.ctrl&&['p','n','g'].includes(key.name!))this.barrier=true;
+   this.skillReview.key(text,key,enter);
+   return;
+  }
   if(this.copyReceipt){
    if(enter||key.ctrl&&key.name==='g'){this.copyReceipt=undefined;this.barrier=true;}
    else if(key.name==='up'||key.name==='pageup')this.copyReceipt.offset=Math.max(0,this.copyReceipt.offset-1);
@@ -174,6 +185,9 @@ export class DailyWorkspace {
   }
   if(key.ctrl&&key.name==='v'&&!this.picker&&!this.overlay){this.safePaste=!this.safePaste;this.focus='composer';this.draw();return;}
   if(this.overlay){if(enter||key.ctrl&&key.name==='g'){this.focus=this.overlay.focus;this.overlay=undefined;this.barrier=true;}else if(key.name==='up'||key.name==='pageup')this.overlay.offset=Math.max(0,this.overlay.offset-(key.name==='up'?1:5));else if(key.name==='down'||key.name==='pagedown')this.overlay.offset+=key.name==='down'?1:5;this.draw();return;}
+  if(key.ctrl&&key.name==='k'&&this.phase==='idle'&&!this.safePaste&&this.supported()){
+   this.closePicker(false);this.openSkills([]);return;
+  }
   if(this.picker){const p=this.picker;if(key.ctrl&&key.name==='g'){this.closePicker(true);return;}if(enter){this.notice='Tab Attach · Ctrl-G Back';this.draw();return;}if(p.capturing)return;if(key.name==='tab'&&!key.shift){this.select();return;}
    if(key.name==='up'||key.name==='tab'&&key.shift)p.index=Math.max(0,p.index-1);else if(key.name==='down')p.index=Math.min(Math.max(0,this.matches().length-1),p.index+1);else if(key.name==='left')p.editor.move(-1);else if(key.name==='right')p.editor.move(1);else if(key.name==='backspace'){p.editor.backspace();p.index=0;}else if(this.printable(text,key)){p.editor.insert(text!);p.index=0;}this.draw();return;}
   if(key.ctrl&&key.name==='g'){if(this.historyIndex!==undefined)this.restoreHistory();this.focus='composer';this.safePaste=false;this.draw();return;}
@@ -194,6 +208,32 @@ export class DailyWorkspace {
   if(key.name==='left')this.editor.move(-1);else if(key.name==='right')this.editor.move(1);else if(key.name==='up'||key.name==='down'){const delta=key.name==='up'?-1:1;if(!this.editor.vertical(delta,Math.max(1,(this.output.columns??80)-3)))this.recall(delta);}else if(key.name==='backspace')this.editor.backspace();else if(key.ctrl&&key.name==='u')this.editor.clear();else if(key.name==='home'||key.ctrl&&key.name==='a')this.editor.caret=0;else if(key.name==='end'||key.ctrl&&key.name==='e')this.editor.caret=this.editor.text.length;else if(this.printable(text,key))this.editor.insert(text!);this.draw();
  }
  private printable(text:string|undefined,key:InputKey):boolean{return !!text&&!key.ctrl&&!key.meta&&!/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(text)&&(!key.name||key.name==='space'||Array.from(key.name).length===1);}
+ private closeSkills():void {
+  this.skillReview?.cancel();
+  this.skillReview=undefined;
+ }
+ private openSkills(requests:string[]):void {
+  const prompt=this.editor.text;
+  this.focus='composer';
+  this.barrier=true;
+  this.skillReview=new SkillReview({
+   workspace:this.options.workspace,policy:this.options.skillPolicy??{home:homedir()},
+   prompt,requests,attachments:this.selected,limit:this.limit,
+   draw:()=>this.draw(),
+   close:()=>{this.closeSkills();this.draw();},
+   insert:name=>{
+    this.closeSkills();
+    this.editor.insert(' @skill:'+name+' ');
+    this.draw();
+   },
+   submit:task=>{
+    this.closeSkills();
+    if(this.phase==='idle'&&this.supported()&&this.editor.text===prompt)this.dispatch(task);
+    else this.draw();
+   },
+  });
+  void this.skillReview.start();
+ }
  private send():void {
   if(!this.supported()){this.notice='Resize terminal · Not submitted';this.draw();return;}
   if(['running','cancelling','command'].includes(this.phase)){this.notice='Busy — draft retained';this.draw();return;}
@@ -202,12 +242,18 @@ export class DailyWorkspace {
   this.barrier=true;
   // Pasted multiline colon text is a task on explicit send, never a command script.
   if(text.trim().startsWith(':')&&!text.includes('\n')){this.editor.clear();void this.command(text.trim());return;}
+  const requests=skillRequests(text);
+  if(requests.length){this.openSkills(requests);return;}
   let prepared:string;try{prepared=prepareAttachedTask(text,this.selected);}catch{this.notice='Task preparation denied · draft retained';this.draw();return;}
+  this.dispatch(prepared);
+ }
+ private dispatch(prepared:string):void {
   const before={text:this.editor.text,caret:this.editor.caret,selected:this.selected,chip:this.chip},admitted=this.history.length;
   this.editor.clear();this.selected=[];this.chip=0;this.phase='running';this.notice='Running · next draft is not submitted';this.draw();
   void this.options.session.runTask(prepared).then(result=>this.options.presentation!.settle(result),error=>{if(this.history.length===admitted){this.editor.text=before.text;this.editor.caret=before.caret;this.selected=before.selected;this.chip=before.chip;}if(this.active){this.active.status='Partial response · local failure';this.active.text=error instanceof Error?error.message:String(error);this.active=undefined;}this.notice='Local error · inspect the diagnostic';}).finally(()=>{if(this.closing)this.finish();else{this.phase='idle';this.draw();}});
  }
  private async command(text:string):Promise<void> {
+  if(text===':skills'){this.openSkills([]);return;}
   if(text===':copy'){this.copyView();return;}
   if(text===':exit'){this.end();return;}
   if(text===':preview'||text===':attachments'){this.preview();return;}
@@ -221,7 +267,7 @@ export class DailyWorkspace {
    }
    else if(text===':trust off'){this.options.session.revokeShellTrust();view.lines.push('Shell session trust revoked. Next command requires Allow once.');}
    else if(text===':details'){const lines:string[]=[];view.copyLines=()=>lines;this.options.presentation!.details(line=>lines.push(line));if(focus==='transcript'){const tool=this.entries.filter(e=>e.role==='Tool')[this.toolCursor];if(tool)view.offset=Math.max(0,view.lines.findIndex(line=>line.includes(tool.text)));}}
-   else if(text===':help')view.lines.push('In native public mode, ask a question about a public document. The model can call web_fetch to read it.','Public GitHub overview: /repo https://github.com/OWNER/REPO (read-only).','After native setup is unavailable: :fallback cancel / once / task; select a scope and submit a new task. Each host action needs approval.','Enter sends an idle nonblank draft; busy Enter never queues.','Alt-Enter: newline. Ctrl-V: safe paste/edit mode; Ctrl-G exits it.','@ file picker; arrows choose; Tab attaches; Enter only hints; Ctrl-P preview; Ctrl-R remove.','Drag to select text. Ctrl-Y copies the full transcript or current view (including retained tool output). :copy also works from the composer.','Use the terminal scrollbar or wheel to read earlier conversation. Up/Down: prompt history at draft edges.','Compatibility: raw Esc reserves a frame prefix, never Back. Ctrl-G backs out; pending tails drain before raw typing resumes. Paste enters literal data.','Ctrl-C exits while idle, including pickers and views. During a task Ctrl-C cancels, then Ctrl-C exits. Ctrl-D exits even with pending input; :exit quits. :details / :runs / :replay ID are view only.');
+   else if(text===':help')view.lines.push('In native public mode, ask a question about a public document. The model can call web_fetch to read it.','Public GitHub overview: /repo https://github.com/OWNER/REPO (read-only).','After native setup is unavailable: :fallback cancel / once / task; select a scope and submit a new task. Each host action needs approval.','Enter sends an idle nonblank draft; busy Enter never queues.','Alt-Enter: newline. Ctrl-V: safe paste/edit mode; Ctrl-G exits it.','@ file picker; arrows choose; Tab attaches; Enter only hints; Ctrl-P preview; Ctrl-R remove.','Ctrl-K or :skills searches local skill names. In a skill comparison Enter opens snapshot review, Tab selects, Ctrl-N skips, Ctrl-G cancels. Send shares selected text with the model and archive.','Drag to select text. Ctrl-Y copies the full transcript or current view (including retained tool output). :copy also works from the composer.','Use the terminal scrollbar or wheel to read earlier conversation. Up/Down: prompt history at draft edges.','Compatibility: raw Esc reserves a frame prefix, never Back. Ctrl-G backs out; pending tails drain before raw typing resumes. Paste enters literal data.','Ctrl-C exits while idle, including pickers and views. During a task Ctrl-C cancels, then Ctrl-C exits. Ctrl-D exits even with pending input; :exit quits. :details / :runs / :replay ID are view only.');
    else if(text===':context')view.lines.push(`Context messages ${this.options.session.contextMessageCount}`);
    else if(text===':runs'){
     const store=this.options.archiveStore;
@@ -249,7 +295,8 @@ export class DailyWorkspace {
     const task=records.find(e=>e.type==='run.started')?.task;
     const status=records.find(e=>e.type==='run.terminal')?.status;
     const evidence=typeof task==='string'?activity.comparison(task,status):undefined;
-    const header=['REPLAY · view only',activity.settledSummary,...(evidence?[evidence]:[])];
+    const bindings=typeof task==='string'?skillDetails(decodeTaskInput(task)):[];
+    const header=['REPLAY · view only',activity.settledSummary,...(evidence?[evidence]:[]),...bindings];
     const partial=status==='model_error'||status==='incomplete'||status==='cancelled';
     const response=partial?'Partial response · '+status+' · :details':'Final response';
     view.lines=[...header,...activity.lines];
@@ -261,7 +308,7 @@ export class DailyWorkspace {
   if(this.overlay===view)this.draw();
  }
  private observe(event:SessionObservation):void {
-  if(event.type==='run.started'){this.runId=event.runId;this.task=event.task;this.activityEntry=undefined;const decoded=decodeAttachedTask(event.task);this.history.push(decoded?.prompt??event.task);if(this.historyIndex!==undefined)this.restoreHistory();this.entries.push({role:'You',text:decoded?.prompt??event.task,status:decoded?`${decoded.attachments.length} attached snapshot(s)`:''});this.active={role:'Pan',text:'',status:event.taskKind==='repository_overview'?'Reading public repository':'Waiting for model'};this.entries.push(this.active);}
+  if(event.type==='run.started'){this.runId=event.runId;this.task=event.task;this.activityEntry=undefined;const decoded=decodeTaskInput(event.task);this.history.push(decoded?.prompt??event.task);if(this.historyIndex!==undefined)this.restoreHistory();this.entries.push({role:'You',text:decoded?.prompt??event.task,bindings:skillDetails(decoded),status:decoded?`${decoded.attachments.length} attached snapshot(s)`:''});this.active={role:'Pan',text:'',status:event.taskKind==='repository_overview'?'Reading public repository':'Waiting for model'};this.entries.push(this.active);}
   if(event.type==='model.turn_started'){this.turnText='';if(this.active){this.active.text='';this.active.status='Responding · provisional';}}
   if(event.type==='model.turn_settled'&&this.active){if(!event.failure)this.active.text=event.text;this.active.status=event.failure?'Partial response':'Response received · provisional';const hint=credentialGuidance(event.failure,this.options.provider,this.options.credentialSource);if(hint){this.entries.push({role:'Notice',status:'Configuration required',text:hint});}}
   if(event.type==='tool.started'&&event.runId===this.runId){if(!this.activityEntry||this.activities.get(this.activityEntry)?.runId!==event.runId){const entry:Entry={role:'Tool',text:'',status:'Activity'};this.entries.push(entry);this.activityEntry=entry;this.activities.set(entry,new ToolActivity(event.runId));}this.activities.get(this.activityEntry)!.observe(event);this.updateActivity();}
@@ -355,7 +402,7 @@ export class DailyWorkspace {
   if(this.phase==='closed')return;
   const w=Math.max(1,this.output.columns??80),h=Math.max(1,this.output.rows??24);
   const view=this.editor.visual(Math.max(1,w-3));
-  if(!this.overlay&&!this.copyReceipt&&!this.picker&&!this.safePaste&&!this.editor.text.includes('\n')){
+  if(!this.skillReview&&!this.overlay&&!this.copyReceipt&&!this.picker&&!this.safePaste&&!this.editor.text.includes('\n')){
    this.drawConversation(w,view);return;
   }
   // Temporary, potentially sensitive views occupy a separate buffer. The
@@ -366,6 +413,9 @@ export class DailyWorkspace {
   const rows:FrameRow[]=[];
   let cursor={row:0,col:0};
   if(!this.supported())rows.push({text:'Pan · Resize terminal (min 40 x 12)'});
+  else if(this.skillReview){
+   for(const text of this.skillReview.lines(w,h))rows.push({text});
+  }
   else {
    rows.push({text:this.header()+' · '+(this.overlay?'preview':this.picker?'picker':'composer')+' · '+this.phase});
    const matches=this.matches(),p=this.picker;const pickerRows=p?Math.min(7,Math.max(3,h-5-composer-1)):0;const bodyRows=h-5-composer-pickerRows;

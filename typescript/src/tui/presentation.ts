@@ -1,5 +1,5 @@
 import { ToolActivity } from "./tool-activity.ts";
-import { decodeAttachedTask } from "../input/task-envelope.ts";
+import { decodeTaskInput } from "../input/task-envelope.ts";
 import type { SessionProgress } from "../runtime/agent-kernel.ts";
 import type { SessionObservation, TaskRunResult } from "../runtime/session.ts";
 
@@ -7,6 +7,13 @@ import { terminalText, identifierPreview } from "./daily-editor.ts";
 export { terminalText, identifierPreview };
 export function framed(label: string, text: string): string[] {
 	return [label, ...text.split("\n").map(line => `│ ${terminalText(line)}`), "└─"];
+}
+export function skillDetails(input:ReturnType<typeof decodeTaskInput>):string[]{
+ if(input?.version!==2)return [];
+ return input.skills.map(({requested,source})=>{
+  const snapshot=input.attachments.find(a=>a.path===source);
+  return "@"+requested+" → "+(snapshot?snapshot.path+" · SHA-256 "+snapshot.sha256:"missing");
+ });
 }
 const missing = "unavailable (not recorded)";
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -85,10 +92,11 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 		return typeof args.path === "string" ? args.path : typeof args.command === "string" ? args.command : "";
 	};
 	function attachedTask(task: string, full: boolean, line = write, field = (label: string, text: string) => emit(framed(label, text))): void {
-		const decoded = decodeAttachedTask(task);
+		const decoded = decodeTaskInput(task);
 		if (!decoded) { if (full) field("Task", task); return; }
 		if (full) field("Original prompt (user data)", decoded.prompt);
 		line(`Recorded attachments ${decoded.attachments.length} · selection-time snapshots · user data`);
+		for(const binding of skillDetails(decoded))line(binding);
 		for (const item of decoded.attachments) {
 			field("Snapshot identity", `${item.path}\n${item.bytes} bytes\nSHA-256 ${item.sha256}`);
 			if (full) field("Recorded snapshot content", item.text);

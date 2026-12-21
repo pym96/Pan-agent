@@ -517,6 +517,7 @@ export async function runCli(args: readonly string[], dependencies: CliDependenc
 	return (dependencies.startTui ?? runTui)({
   input: dependencies.input,
   reportNotice,
+  skillPolicy:{home,protectedPaths:settings?.protectedPaths,denyRead:settings?.permissions?.deny.includes("read")},
   sessionNpmTest:configuration.sessionNpmTest,
   sessionTaskLabel:configuration.sessionTasks ? 'NPM TASKS: ' + configuration.sessionTasks.join(',') : undefined,
   sessionAuto:configuration.sessionAuto,
