@@ -49,14 +49,46 @@ export class UpstreamHttpError extends Error {
   readonly status: number;
   readonly rateLimited: boolean;
   readonly retryAfterMs?: number;
-  constructor(status: number, rateLimited = status === 429, retryAfter?: string) {
+  readonly coreHoldMs?: number;
+  constructor(status: number, rateLimited = status === 429, retryAfter?: string, coreHoldMs?: number) {
     const delay = retryAfter === undefined ? undefined : retryDelay(retryAfter);
     if (status === 403 && Number.isFinite(delay)) rateLimited = true;
     super("upstream HTTP " + status + (rateLimited ? " (rate limited)" : ""));
     this.status = status; this.rateLimited = rateLimited;
     this.retryAfterMs = delay;
+    this.coreHoldMs = coreHoldMs;
   }
 }
+// GitHub's public REST repository endpoints share the unauthenticated core
+// quota. Normalize only for classification, never for a send or cache key.
+export function repositoryQuota(url: URL): boolean {
+  if (url.origin !== "https://api.github.com") return false;
+  const path = url.pathname.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex,16)));
+  return /^\/+(?:repos|repositories)(?:\/|$)/i.test(path);
+}
+
+function upstreamFailure(url: URL, status: number, response: http.IncomingMessage): UpstreamHttpError {
+  // Duplicates, even if equal, cannot establish a unique server instruction.
+  const header = (name: string) => {
+    const values = response.headersDistinct?.[name];
+    if (values) return values.length === 1 ? values[0] : "";
+    const value = response.headers[name];
+    return Array.isArray(value) ? "" : value;
+  };
+  const exhausted = header("x-ratelimit-remaining") === "0";
+  const resource = header("x-ratelimit-resource");
+  let hold: number | undefined;
+  if (exhausted && (status === 403 || status === 429) && repositoryQuota(url)
+      && (resource === undefined || resource === "core")) {
+    const reset = header("x-ratelimit-reset") ?? "";
+    const delay = /^\d+$/.test(reset) ? Number(reset) * 1000 - Date.now() : NaN;
+    // Public limits normally reset hourly. Reject stale epochs, millisecond
+    // timestamps and implausible dates. Never invent a server reset time.
+    hold = delay > 0 && delay <= 86_400_000 ? delay : 60_000;
+  }
+  return new UpstreamHttpError(status, status === 429 || status === 403 && exhausted, header("retry-after"), hold);
+}
+
 // A stored wait conveys the earlier status but is not a fresh HTTP response.
 export class DeferredRead extends UpstreamHttpError {}
 export type ResolveAddresses = (name: string) => Promise<readonly string[]>;
@@ -217,10 +249,7 @@ async function getOne(url: URL, tcp: Socket, signal: AbortSignal, options: Respo
         return {redirect: next};
       }
       if (status < 200 || status >= 300) {
-        const delays = response.headersDistinct?.["retry-after"];
-        const retryAfter = delays && delays.length > 1 ? "" : response.headers["retry-after"];
-        throw new UpstreamHttpError(status, status === 429 || (status === 403 &&
-          response.headers["x-ratelimit-remaining"] === "0"), retryAfter);
+        throw upstreamFailure(url, status, response);
       }
       if (options.documentOnly) {
         const type = (response.headers["content-type"] ?? "").split(";")[0]!.toLowerCase().trim();

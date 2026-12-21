@@ -153,7 +153,7 @@ test('PART1 comparison evidence follows recorded retrieval, independently of mod
  const web=createWebFetch({mode:()=>mode, githubProxy:false, repository:async()=>assert.fail(),
   document:async source=>{
    requests++;
-   if(!available)throw new Denied('private-failure');
+   if(!available||source.search==='?missing')throw new Denied('private-failure');
    return {text:'Public only',finalUrl:source.href};
   }});
  const {adapter,faux}=scriptedAdapter();
@@ -172,7 +172,7 @@ test('PART1 comparison evidence follows recorded retrieval, independently of mod
  session.setApprovalChannel(async r=>({requestId:r.requestId,decision:'allow-once'}));
  let serial=0;
  const read=(path:string)=>call('read',{path},{id:'r'+ ++serial});
- const fetch=()=>call('web_fetch',{url},{id:'w'+ ++serial});
+ const fetch=(target=url)=>call('web_fetch',{url:target},{id:'w'+ ++serial});
  const task='Compare local.md with '+url;
  const missing='Compare local @skills/a/ with '+url;
  async function run(prompt:string,calls:ReturnType<typeof call>[],final=response('I compared everything.')) {
@@ -194,6 +194,13 @@ test('PART1 comparison evidence follows recorded retrieval, independently of mod
   assert.equal(faux.state.callCount,calls.length?2:1);
   return {display,replay,content,result};
  }
+ const question="https://github.com/example/skills 我自己的skills有没有体现写作哲学呢";
+ const noWeb=await run(question,[]);
+ assert.match(noWeb.display,/No public document read/);
+ const none=await run(question,[fetch()]);
+ assert.equal(none.result.status,"completed");
+ assert.match(none.display,/Model turn ended/);
+ for(const text of [none.display,none.replay])assert.match(text,/Evidence unavailable/);
  const partial=await run(task,[read('local.md'),fetch()]);
  for(const text of [partial.display,partial.replay]){
   assert.match(text,/Partial evidence.*Local.*1\/1.*Web.*failed/i);
@@ -201,7 +208,7 @@ test('PART1 comparison evidence follows recorded retrieval, independently of mod
  }
  assert.match(partial.content,/Local only/);
  assert.match(partial.replay,/destination_denied.*ask_operator/);
- assert.match(faux.state.requests[1]!.context.systemPrompt,/only supported findings/);
+ assert.match(faux.state.requests.at(-1)!.context.systemPrompt,/only supported findings/);
  const blocked=await run(missing,[read('skills/a/SKILL.md'),fetch()],response(''));
  assert.match(blocked.display,/Evidence unavailable.*Local.*failed.*Web.*failed/i);
  assert.match(blocked.replay,/file_not_found.*ask_for_path/);
@@ -210,6 +217,12 @@ test('PART1 comparison evidence follows recorded retrieval, independently of mod
  const attached=prepareAttachedTask('Compare attachment with '+url,[{path:'a',text:'hi',bytes:2,sha256:attachmentHash('hi')}]);
  assert.match((await run(attached,[fetch()])).display,/Partial evidence.*snapshot.*Web.*failed/i);
  available=true;
+ const some=await run(question,[fetch(),fetch(url+"?missing")]);
+ assert.equal(some.result.status,"completed");
+ assert.match(some.display,/Model turn ended/);
+ for(const text of [some.display,some.replay])assert.match(text,/Partial evidence/);
+ const full=await run(question,[fetch()]);
+ assert.doesNotMatch(full.display,/Partial evidence|:details/i);
  const localFailure=await run(missing,[read('skills/a/SKILL.md'),fetch()]);
  assert.match(localFailure.display,/Partial evidence.*Local.*failed.*Web.*text/i);
  assert.match(localFailure.content,/Public only/);

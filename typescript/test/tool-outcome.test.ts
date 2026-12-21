@@ -26,7 +26,7 @@ type Call = [string, JsonObject];
 type Wire = {role: string; tool_call_id: string; content: string};
 type Event = Extract<SessionObservation, {type: "tool.settled"}>;
 
-async function fixture(t: TestContext, provider: "kimi" | "deepseek", rounds: Call[][]) {
+async function fixture(t: TestContext, provider: "kimi" | "deepseek", rounds: Call[][], beforeExchange?:(index:number)=>void) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pan-result-")));
   const work = join(root, "work");
   await mkdir(work);
@@ -35,6 +35,7 @@ async function fixture(t: TestContext, provider: "kimi" | "deepseek", rounds: Ca
   let serial = 0;
   const transport = {async send({body}: {body: string}) {
     const {messages, model} = JSON.parse(body);
+    beforeExchange?.(requests.length);
     const calls = rounds[requests.length]!;
     requests.push(messages.filter((m: Wire) => m.role === "tool"));
     const chunk = (delta: object, finish_reason: string | null = null) => "data: " + JSON.stringify({
@@ -128,9 +129,11 @@ for (const provider of ["kimi", "deepseek"] as const) {
   });
 
   test(`CAUSE1 SEC1 ${provider}: policy, private diagnostics, HTTP, transport, shell settlement`, async t => {
+    // Metadata has no equivalent raw fallback. Observe the primary causes directly.
+    const metadata=()=>fetch("https://api.github.com/repos/acme/docs");
     const f = await fixture(t, provider, [[file("."), ["read",{}], file(".env"), ["bash",{command:"denied"}],
       ["bash",{command:"printf failing-test >&2; exit 7"}], ["bash",{command:"sleep 2",timeout:0.02}],
-      ["bash",{command:"printf success"}], fetch(),fetch(),fetch(),fetch(),fetch(),["legacy",{}],["thrown",{}]],[]]);
+      ["bash",{command:"printf success"}], metadata(),metadata(),metadata(),metadata(),metadata(),["legacy",{}],["thrown",{}]],[]]);
     const failures = [new Denied(canary),new UpstreamHttpError(403,true),new UpstreamHttpError(403),
       new Error("rate limited "+canary),new UpstreamHttpError(429)];
     const web = createWebFetch({mode:()=>mode, githubProxy:false, document:async()=>assert.fail(),
@@ -512,4 +515,128 @@ test("LIFE1 VPN details require GitHub provenance and a send, preserve old synth
   assert.match(replay(legacy).lines[0]!,/Diagnostic unavailable/);
   assert.match(replay(legacy).lines[1]!,/synthetic_dns/);
   assert.match(replay(legacy+canary).lines[1]!,/Diagnostic unavailable/);
+});
+
+for (const provider of ["kimi","deepseek"] as const) {
+  test(`FALL1 OBS1 ${provider}: held API, raw evidence, prior page and strict provenance`, async t=>{
+    const api="https://api.github.com/repos/acme/docs";
+    const raw="https://raw.githubusercontent.com/acme/docs/HEAD/README.md";
+    const f=await fixture(t,provider,[[fetch(api),fetch(url),fetch(raw),fetch(api+"/readme")],[]]);
+    const reads:string[]=[];
+    const web=createWebFetch({mode:()=>mode,githubProxy:false,
+      repository:async(_,part,__,observe)=>{
+        reads.push(part);observe?.("send");
+        throw new UpstreamHttpError(403,true,undefined,60000);
+      },
+      document:async(target,_,__,observe)=>{
+        reads.push(target.href);observe?.("send");
+        return {text:"readme evidence",finalUrl:target.href,nextOffset:12000};
+      }});
+    const result=await f.start([web]).runTask("Which topic does "+url+" cover?");
+    assert.equal(result.status,"completed",result.reason);
+    const wire=f.wire();
+    assert.match(wire[0]!,/rate_limited.*wait at least/);
+    const page=JSON.parse(wire[1]!);
+    assert.equal(page.untrustedDocument,"readme evidence");
+    assert.equal(page.source,raw);
+    assert.equal(page.truncated,true);
+    assert.match(page.notice,/prior wait.*Metadata unavailable/);
+    assert.equal(page.attempts,1);
+    assert.equal(page.sent,1);
+    assert.match(wire[2]!,/Already read.*12000/);
+    assert.match(wire[3]!,/earlier raw README/);
+    const records=await f.store.readArchive(result.runId);
+    const view=ToolActivity.replay(records,result.runId);
+    assert.doesNotMatch(view.lines.join("\n"),/unavailable · effect=unknown|Unverified/);
+    assert.match(view.lines[1]!,/attempts=1.*GETs=1.*README fallback/);
+    assert.match(view.settledSummary,/metadata unavailable/i);
+    const d=f.events[1]!.details as JsonObject;
+    const receipt=d.webRead as JsonObject;
+    for (const patch of [{sent:0},{attempts:2},{readme:{...receipt.readme as JsonObject,metadata:true}},
+      {readme:{...receipt.readme as JsonObject,raw:canary}},{readme:{...receipt.readme as JsonObject,apiWait:0}}]){
+      const altered=records.map(r=>r.type==="tool.settled" && r.toolCallId===f.events[1]!.toolCallId ?
+        {...r,details:{...d,webRead:{...receipt,...patch}}}:r);
+      const invalid=ToolActivity.replay(altered,result.runId);
+      assert.match(invalid.lines[1]!,/Diagnostic unavailable/);
+      assert.match(invalid.lines[2]!,/Unverified/);
+      assert.doesNotMatch(invalid.copyLines.join("\n"),/SECRET-canary/);
+    }
+    assert.deepEqual(reads,["metadata",raw]);
+  });
+}
+
+test("FALL1 partial overview preserves validated metadata and separates failed raw GETs",async t=>{
+  for(const missing of [true,false]){
+    const f=await fixture(t,"deepseek",[[fetch()],[]]);
+    const web=createWebFetch({mode:()=>mode,githubProxy:false,
+      repository:async(slug,part,_,observe)=>{
+        observe?.("send");
+        if(part==="metadata")return Buffer.from(JSON.stringify({private:false,full_name:slug,description:"metadata value"}));
+        throw new UpstreamHttpError(429,true,"30");
+      },document:async(target,_,__,observe)=>{
+        observe?.("send");
+        if(missing)throw new UpstreamHttpError(404);
+        return {text:"readme value",finalUrl:target.href};
+      }});
+    const r=await f.start([web]).runTask("How does "+url+" work?");
+    const body=JSON.parse(f.wire()[0]!);
+    assert.match(missing?body.untrustedDocument:body.untrustedMetadata,/metadata value/);
+    assert.equal(body.source,missing?"https://api.github.com/repos/acme/docs":"https://raw.githubusercontent.com/acme/docs/HEAD/README.md");
+    if(!missing)assert.equal(body.untrustedDocument,"readme value");
+    const view=ToolActivity.replay(await f.store.readArchive(r.runId),r.runId);
+    assert.match(view.lines[0]!,/attempts=3.*GETs=3.*README fallback/);
+    assert.match(view.settledSummary,missing?/Metadata only/:/Using raw README/);
+  }
+});
+
+test("PROGRESS1 duplicate references in a batch never displace useful reads or bypass expiry",async t=>{
+  const doc="https://docs.example.org/a";
+  const api="https://api.github.com/repos/acme/docs";
+  let now=0;
+  const f=await fixture(t,"deepseek",[[fetch(doc),fetch(doc),fetch(doc),fetch(doc),["web_fetch",{url:doc,offset:12000}]],
+    [fetch(api),fetch(api),fetch(api)],[fetch(api)],[]],i=>{if(i===2)now=45000;});
+  t.mock.method(performance,"now",()=>now);
+  const visits:string[]=[];
+  const web=createWebFetch({mode:()=>mode,githubProxy:false,
+    repository:async(_,part)=>{
+      visits.push(part);
+      if(visits.length===3)throw new UpstreamHttpError(403,true,"45");
+      return Buffer.from("recovered");
+    },document:async(target,_,offset)=>{
+      visits.push(target.href+" "+offset);
+      return {text:"part "+offset,finalUrl:target.href,...(offset?{}:{nextOffset:12000})};
+    }});
+  const execute=web.execute;
+  let executions=0;
+  const run=await f.start([{...web,execute:async request=>{
+    ++executions;
+    return execute(request);
+  }}]).runTask("Which topics does "+url+" cover?");
+  assert.equal(run.status,"completed");
+  assert.equal(executions,7);
+  assert.deepEqual(visits,[doc+" 0",doc+" 12000","metadata","metadata"]);
+  assert.deepEqual(f.causes(),["web_fetch","page_reference","page_reference","repeated_read","web_fetch",
+    "rate_limited","rate_limited","repeated_read","web_fetch"]);
+  const replay=ToolActivity.replay(await f.store.readArchive(run.runId),run.runId);
+  assert.match(replay.lines[3]!,/repeated_read.*attempts=0.*GETs=0/);
+});
+
+test("FALL1 literal comparison permits no implicit fallback, redirect or model-chosen alias",async t=>{
+  const api="https://api.github.com/repos/acme/docs/readme";
+  const raw="https://raw.githubusercontent.com/acme/docs/HEAD/README.md";
+  for(const source of [api,url,url+"?q=1"]){
+    const f=await fixture(t,"deepseek",[[fetch(source),fetch(raw)],[]]);
+    const visits:string[]=[];
+    const web=createWebFetch({mode:()=>mode,githubProxy:false,
+      repository:async(_,part)=>{visits.push(part);throw new UpstreamHttpError(403,true);},
+      document:async(target,_,__,observe)=>{
+        visits.push(target.href);
+        if(target.search)observe?.("target",new URL(raw));
+        return {text:"evidence",finalUrl:target.href};
+      }});
+    const result=await f.start([web]).runTask("Compare local report.md with "+source);
+    assert.equal(result.status,"completed");
+    assert.deepEqual(visits,source===api?["readme"]:source===url?["metadata",raw]:[source]);
+    assert.deepEqual(f.causes(),[source===api?"rate_limited":source===url?"web_fetch":"destination_denied","scope_denied"]);
+  }
 });

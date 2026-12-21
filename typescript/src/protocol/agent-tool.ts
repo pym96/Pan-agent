@@ -16,6 +16,8 @@ export interface AgentToolInvocation<TArguments extends JsonObject> {
 	readonly signal: AbortSignal;
 	/** Native callers validate the final, possibly wrapped output before recording progress. */
 	readonly deferOutput?: boolean;
+	/** Session-only authority for literal document comparisons. */
+	readonly allowedSources?: ReadonlySet<string>;
 }
 
 export interface AgentToolExecutionResult<TDetails extends JsonValue | undefined = JsonValue | undefined> {

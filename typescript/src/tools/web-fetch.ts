@@ -1,10 +1,11 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
-import { licenseNotice, overviewNotice, pageReferenceText, toolFailure, type ToolErrorCode } from "../protocol/tool-outcome.ts";
+import { licenseNotice, overviewNotice, readmeNotice, pageReferenceText, toolFailure, type ToolErrorCode } from "../protocol/tool-outcome.ts";
 import type { AgentTool, AgentToolExecutionResult } from "../protocol/agent-tool.ts";
-import { DeferredRead, Denied, documentUrl, ProxyTransportError, UpstreamHttpError, repositoryEndpoint, validRepository, type ObserveRead } from "../sandbox/native/network.ts";
+import { DocumentDenied, DeferredRead, Denied, documentUrl, ProxyTransportError, UpstreamHttpError, repositoryEndpoint, validRepository, type ObserveRead } from "../sandbox/native/network.ts";
 import { publicReadError, repositoryOverview, type RepositoryRead } from "../runtime/repository-overview.ts";
 import { documentWindowSize, type DocumentWindow } from "../sandbox/native/document-text.ts";
-import { WebRead, type ReadWaits } from "./web-recovery.ts";
+import { WebRead } from "./web-recovery.ts";
 
 interface DocumentReader {
   readonly mode: () => unknown;
@@ -30,14 +31,11 @@ function boundedRepositoryText(input: string, offset: number): DocumentWindow {
 export function createWebFetch(reader: DocumentReader): AgentTool {
   // NativeKernel gives each task its own signal and settles calls serially. Retain
   // progress only. The full result already exists in the model's current context.
-  type Progress = {nextOffset?: number; prefix: boolean};
+  type Progress = {nextOffset?: number; prefix: boolean; refreshAt?:number};
   const pages = new WeakMap<AbortSignal, Map<string, Progress>>();
-  // Honor an outstanding upstream delay even when the model repeats the
-  // request with a different page offset. Preserve separate query identities.
-  const waits = new WeakMap<AbortSignal, ReadWaits>();
   // A wrapped executor may reject, replace or corrupt a page after our read.
   // Keep one tentative result per serial task, separate from accepted pages.
-  const pending = new WeakMap<AbortSignal, {id:string; key:string; text:string; accept:()=>void}>();
+  const pending = new WeakMap<AbortSignal, {id:string; key:string; text:string; details:AgentToolExecutionResult["details"]; accept:()=>void}>();
   const pageKey = (mode:unknown, url:unknown, offset:unknown, deferred:boolean) =>
     createHash("sha256").update(JSON.stringify([mode, url, offset, deferred])).digest("hex");
   return {
@@ -64,41 +62,51 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
       pending.delete(invocation.signal);
       const block = result.content[0];
       if (!staged || staged.id !== invocation.toolCallId || block?.type !== "text" || block.text !== staged.text ||
+          !isDeepStrictEqual(result.details,staged.details) ||
           staged.key !== pageKey(reader.mode(), args.url, args.offset ?? 0, true)) return false;
       staged.accept();
       return true;
     },
-    async execute({arguments: args, signal: cancelled, toolCallId, deferOutput}) {
+    async execute({arguments: args, signal: cancelled, toolCallId, deferOutput, allowedSources}) {
       const mode = reader.mode();
-      const taskWaits = waits.get(cancelled) ?? new Map();
-      waits.set(cancelled, taskWaits);
-      const request = new WebRead(cancelled, () => reader.mode() === mode, taskWaits);
+      const request = new WebRead(cancelled, () => reader.mode() === mode);
       const webRead = request.evidence;
       const errorResult = (text: string, code: ToolErrorCode) =>
-        ({content: [{type: "text" as const, text}], isError: true, failure: toolFailure(code), details:{webRead:{...webRead}}});
+        ({content: [{type: "text" as const, text}], isError: true, failure: toolFailure(code), details:{webRead:{...webRead,...(webRead.attempts ? {} : {sent:0})}}});
       let failureCode: ToolErrorCode | undefined;
       if (!nativePublic(mode)) return errorResult(unavailable, "permission_denied");
       const signal = request.signal;
       const url = documentUrl(args.url);
       const offset = typeof args.offset === "number" ? args.offset : 0;
-      const key = pageKey(mode, url.href, offset, !!deferOutput);
+      const sourceKey = (source:string) => pageKey(mode, source, offset, !!deferOutput);
+      const key = sourceKey(url.href);
       const page = (text: string, details?: AgentToolExecutionResult["details"], progress?: Progress): AgentToolExecutionResult => {
         const accept = () => {
           if (!progress) return;
           const seen = pages.get(cancelled) ?? new Map<string, Progress>();
-          seen.set(key, progress);
+          // An alternate page remains usable under its own URL. The primary
+          // request can recover independently once the observed hold expires.
+          seen.set(key, webRead.readme ? {...progress,refreshAt:request.policy.retryAt} : progress);
+          if (webRead.readme && !webRead.readme.failure)
+            seen.set(sourceKey(webRead.readme.raw),progress);
           pages.set(cancelled, seen);
         };
-        if (deferOutput) pending.set(cancelled, {id:toolCallId, key, text, accept});
+        if (deferOutput) pending.set(cancelled, {id:toolCallId, key, text, details:structuredClone(details), accept});
         else accept(); // Direct consumers receive this exact result without a kernel.
         return {content:[{type:"text",text}], ...(details === undefined ? {} : {details})};
       };
       const repositoryTransport = () => reader.repositoryTransport?.() ?? (reader.githubProxy ? "github-loopback-proxy" : "native-public-get");
-      const document = async (source: URL, notice?: string, fallback?: 403 | 429) => {
+      const document = async (source: URL, notice?: string, fallback?: 403 | 429 | "readme") => {
         const doc = await request.get(source.href, (attempt, observe) => {
-          if (fallback) webRead.fallback = fallback;
-          return reader.document(new URL(source), attempt, offset, observe);
+          if (typeof fallback === "number") webRead.fallback = fallback;
+          return reader.document(new URL(source), attempt, offset, (phase,target) => {
+            if (phase === "target" && (fallback || allowedSources && (!target || !allowedSources.has(target.href))))
+              throw new Denied("Document redirect outside read scope");
+            observe(phase,target);
+          });
         }, fallback ? "once" : "retry");
+        if ((fallback && doc.finalUrl !== source.href) || (allowedSources && !fallback && !allowedSources.has(doc.finalUrl)))
+          throw new Denied("Unexpected document source");
         return {text:doc.text, nextOffset:doc.nextOffset, source:doc.finalUrl,
           transport: doc.transport ?? "native-public-get", notice, prefix: false};
       };
@@ -119,13 +127,52 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
           throw new Denied(upstream + "; default-branch LICENSE read failed: " + why);
         }
       };
+      const readme = async (slug:string, throttle:UpstreamHttpError, metadata?:string) => {
+        const raw = "https://raw.githubusercontent.com/" + slug + "/HEAD/README.md";
+        if (![403,429].includes(throttle.status) ||
+            allowedSources && !allowedSources.has("https://github.com/" + slug) && !allowedSources.has(raw))
+          throw throttle;
+        request.check();
+        const recovery = {
+          raw, status:throttle.status, metadata:!!metadata,
+          ...(webRead.deferred ? {held:true as const} : {}),
+          ...(webRead.waitSeconds ? {apiWait:webRead.waitSeconds} : {}),
+        };
+        webRead.readme = recovery;
+        delete webRead.waitSeconds;
+        delete webRead.deferred;
+        const partial = (failure:ToolErrorCode | "prior" | "skipped") => {
+          webRead.readme = {...recovery,failure};
+          if (!metadata || offset !== 0) {
+            failureCode = failure === "prior" || failure === "skipped" ? "rate_limited" : failure;
+            throw new Denied(readmeNotice(webRead.readme));
+          }
+          return {source:repositoryEndpoint(slug,"metadata"),transport:repositoryTransport(),
+            text:metadata,nextOffset:undefined,notice:readmeNotice(webRead.readme)};
+        };
+        if (pages.get(cancelled)?.has(sourceKey(raw))) return partial("prior");
+        if (!request.policy.mayFallback(raw,offset)) return partial("skipped");
+        try {
+          const doc = await document(new URL(raw),undefined,"readme");
+          if (!doc.text?.replace(/[\p{Cc}\p{Cf}]/gu,"").trim()) throw new DocumentDenied("Empty README");
+          return {...doc,notice:readmeNotice(recovery),
+            ...(metadata ? {untrustedMetadata:metadata} : {})};
+        } catch (error) {
+          request.check();
+          request.policy.failedFallback(raw,offset);
+          return partial(publicReadError(error));
+        }
+      };
       const read = async () => {
         if (url.href.includes("?")) return document(url);
         const root = url.origin === "https://github.com" && url.pathname.match(/^\/([^/]+\/[^/]+)\/?$/)?.[1]?.replace(/\.git$/i, "");
         if (root && validRepository(root)) {
+          let limited: {throttle:UpstreamHttpError; metadata?:string} | undefined;
           const answer = await repositoryOverview({slug: root}, mode, (slug, part) =>
-            request.get(repositoryEndpoint(slug, part), (attempt, observe) => reader.repository(slug, part, attempt, observe), "once"), signal, reader.githubProxy);
+            request.get(repositoryEndpoint(slug, part), (attempt, observe) => reader.repository(slug, part, attempt, observe), "once"),
+            signal, reader.githubProxy, (throttle,metadata)=>{limited={throttle,metadata};});
           if (answer.status !== "completed") {
+            if (limited) return readme(root,limited.throttle,limited.metadata);
             failureCode = answer.failureCode ?? "document_denied";
             throw new Denied(answer.finalText);
           }
@@ -142,7 +189,12 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
             const body = await request.get(repositoryEndpoint(slug, part), (attempt, observe) => reader.repository(slug, part, attempt, observe), part === "license" ? "license" : "retry");
             return {...boundedRepositoryText(body.toString("utf8"), offset), source: url.href, transport: repositoryTransport(), prefix: part === "readme" && body.length === 32768};
           } catch (error) {
-            if (!(error instanceof DeferredRead) && part === "license" && error instanceof UpstreamHttpError && [403, 429].includes(error.status)) return license(slug, error.status, error.rateLimited);
+            if (part === "readme" && error instanceof UpstreamHttpError && error.rateLimited)
+              return readme(slug,error);
+            if (part === "license" && error instanceof UpstreamHttpError && !(error instanceof DeferredRead)
+                && [403,429].includes(error.status)
+                && (!allowedSources || allowedSources.has("https://raw.githubusercontent.com/"+slug+"/HEAD/LICENSE")))
+              return license(slug, error.status, error.rateLimited);
             throw error;
           }
         }
@@ -151,7 +203,7 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
       try {
         signal.throwIfAborted();
         const prior = pages.get(cancelled)?.get(key);
-        if (prior) return page(pageReferenceText(url.href, offset, prior.nextOffset, prior.prefix));
+        if (prior && request.policy.stillCurrent(prior.refreshAt)) return page(pageReferenceText(url.href, offset, prior.nextOffset, prior.prefix));
         const result = await request.run(read);
         // Only a validated page can advance the task's pagination state.
         try {
@@ -167,7 +219,9 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
           requestedUrl: url.href, source: result.source, truncated, nextOffset: result.nextOffset,
           ...(prefix ? {scope:"GitHub README prefix only"} : {}),
           ...("notice" in result && result.notice ? {notice:result.notice} : {}),
+          ...("untrustedMetadata" in result ? {untrustedMetadata:result.untrustedMetadata} : {}),
           ...(webRead.retry ? {retry:webRead.retry, attempts:webRead.attempts} : {}),
+          ...(webRead.readme ? {attempts:webRead.attempts, sent:webRead.sent} : {}),
           untrustedDocument: text,
         });
         request.check();
@@ -179,6 +233,7 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
           error instanceof TypeError && (error as NodeJS.ErrnoException).code === "ERR_ENCODING_INVALID_ENCODED_DATA" ? "unsupported document encoding" : "public document request failed";
         const code = cancelled.aborted ? "cancelled" : signal.aborted
           ? "transport_timeout" : failureCode ?? publicReadError(error);
+        if (webRead.readme && !webRead.readme.failure) webRead.readme.failure = code;
         return errorResult("web_fetch: " + message, code);
       }
     },

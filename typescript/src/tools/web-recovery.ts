@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ReadEvidence } from "../protocol/tool-outcome.ts";
-import { DeferredRead, Denied, ProxyTransportError, UpstreamHttpError, type ObserveRead } from "../sandbox/native/network.ts";
+import type { ToolCall, ToolResult } from "../protocol/canonical-protocol.ts";
+import { repositoryQuota, DeferredRead, Denied, ProxyTransportError, UpstreamHttpError, type ObserveRead } from "../sandbox/native/network.ts";
 
 const deadlineMs = 15_000;
 const timeout = () => new DOMException("Public read deadline", "TimeoutError");
@@ -34,9 +35,94 @@ function transient(error: unknown, received: boolean): ReadEvidence["retry"] {
 
 // Keys represent actual origin requests, including hidden redirect targets.
 // Store only their digests and the status needed to classify a deferred call.
-export type ReadWaits = Map<string,{until:number; status:number; rateLimited:boolean}>;
+type Wait = {until:number; status:number; rateLimited:boolean};
 const identity = (href: string) => createHash("sha256").update(href).digest("hex");
 const seconds = (ms: number) => Math.ceil(Math.min(Number.MAX_SAFE_INTEGER, ms) / 1000);
+
+// Serial NativeKernel tasks own a signal. Only digests and recovery decisions
+// survive a call. Nothing here is shared between tasks or restored on replay.
+class RecoveryPolicy {
+  private readonly waits = new Map<string,Wait>();
+  private readonly unavailable = new Map<string,number>();
+  private readonly stalls = new Map<string,{count:number; until:number}>();
+  private expiry = Infinity;
+
+  beginCall() { this.expiry = Infinity; }
+  get retryAt() { return this.expiry; }
+  stillCurrent(until = Infinity) {
+    if (until <= performance.now()) return false;
+    this.expiry = Math.min(this.expiry,until);
+    return true;
+  }
+
+  wait(target: URL) {
+    const exact = this.waits.get(identity(target.href));
+    const core = repositoryQuota(target) ? this.waits.get("core") : undefined;
+    const wait = core && core.until >= (exact?.until ?? 0) ? core : exact;
+    if (wait && this.stillCurrent(wait.until)) return wait;
+  }
+
+  record(target: URL, error: UpstreamHttpError) {
+    const delay = error.retryAfterMs;
+    const hold = (key:string, ms:number) => {
+      const until = Number.isSafeInteger(ms) ? performance.now() + ms : Infinity;
+      if (until > (this.waits.get(key)?.until ?? 0))
+        this.waits.set(key, {until,status:error.status,rateLimited:error.rateLimited});
+    };
+    if (delay && delay > 0) hold(identity(target.href),delay);
+    if (error.coreHoldMs && repositoryQuota(target)) {
+      const sharedDelay = delay && delay <= 86_400_000 ? delay : 0;
+      hold("core",Math.max(error.coreHoldMs,sharedDelay));
+    }
+    return this.wait(target);
+  }
+
+  // Avoid re-fetching the same unavailable raw file through multiple API
+  // aliases. An explicit read, a changed offset or expiry can make progress.
+  mayFallback(raw:string, offset:number) {
+    const until = this.unavailable.get(identity(raw+" "+offset));
+    return !until || !this.stillCurrent(until);
+  }
+  failedFallback(raw:string, offset:number) {
+    this.unavailable.set(identity(raw+" "+offset),this.expiry);
+  }
+
+  private key(call:ToolCall) {
+    let url = call.arguments.url;
+    try { if (typeof url === "string") url = new URL(url).href; } catch { /* invalid input */ }
+    return identity(JSON.stringify([url,call.arguments.offset ?? 0]));
+  }
+
+  blocked(call:ToolCall) {
+    if (call.name !== "web_fetch") return false;
+    this.beginCall();
+    const stall = this.stalls.get(this.key(call));
+    return !!stall && stall.count >= 2 && performance.now() < stall.until;
+  }
+
+  settled(call: ToolCall, result:ToolResult) {
+    // An unsupported tool or another failed read is not progress. Keep the
+    // guard even if an attempted shell command separates identical requests.
+    if (result.outcome?.kind === "success" && result.outcome.data.kind !== "page_reference") {
+      this.stalls.clear();
+      return true;
+    }
+    if (call.name === "web_fetch") {
+      const key = this.key(call);
+      const previous = this.stalls.get(key);
+      const count = previous && performance.now() < previous.until ? previous.count + 1 : 1;
+      this.stalls.set(key,{count,until:this.expiry});
+    }
+    return false;
+  }
+}
+
+const tasks = new WeakMap<AbortSignal,RecoveryPolicy>();
+export function taskRecovery(signal:AbortSignal) {
+  let policy = tasks.get(signal);
+  if (!policy) tasks.set(signal,policy = new RecoveryPolicy());
+  return policy;
+}
 
 /** One invocation owns its deadline, evidence and single additional attempt. */
 export class WebRead {
@@ -46,9 +132,10 @@ export class WebRead {
   readonly evidence: ReadEvidence = {attempts:0};
 
   private readonly inScope: () => boolean;
-  private readonly waits: ReadWaits;
-  constructor(cancelled: AbortSignal, inScope: () => boolean, waits: ReadWaits) {
-    this.waits = waits;
+  readonly policy: RecoveryPolicy;
+  constructor(cancelled: AbortSignal, inScope: () => boolean) {
+    this.policy = taskRecovery(cancelled);
+    this.policy.beginCall();
     this.inScope = inScope;
     this.signal = AbortSignal.any([cancelled, this.deadline.signal]);
   }
@@ -68,12 +155,10 @@ export class WebRead {
     } finally { clearTimeout(alarm); }
   }
 
-  private checkWait(key: string) {
-    const wait = this.waits.get(key);
+  private checkWait(target: URL) {
+    const wait = this.policy.wait(target);
     if (!wait) return;
-    const remaining = wait.until - performance.now();
-    if (remaining <= 0) { this.waits.delete(key); return; }
-    this.evidence.waitSeconds = seconds(remaining);
+    this.evidence.waitSeconds = Math.max(1,seconds(wait.until - performance.now()));
     this.evidence.deferred = true;
     throw new DeferredRead(wait.status, wait.rateLimited);
   }
@@ -82,8 +167,8 @@ export class WebRead {
     const stats = this.evidence;
     this.check();
     if (!this.inScope()) throw new Denied("Public read scope changed");
-    let key = identity(endpoint);
-    this.checkWait(key);
+    let current = new URL(endpoint);
+    this.checkWait(current);
     const first = policy !== "once" && stats.attempts === 0;
     const trial = new AbortController();
     const signal = first ? AbortSignal.any([this.signal, trial.signal]) : this.signal;
@@ -97,8 +182,8 @@ export class WebRead {
       if (first && !received && performance.now() >= trialEnd) trial.abort(timeout());
       signal.throwIfAborted();
       if (phase === "target" && target) {
-        key = identity(target.href);
-        this.checkWait(key);
+        current = target;
+        this.checkWait(current);
       }
       if (phase === "check") stats.sent ??= 0;
       if (phase === "send") stats.sent = (stats.sent ?? 0) + 1;
@@ -116,16 +201,11 @@ export class WebRead {
       this.check();
       if (error instanceof DeferredRead) throw error;
       const reason = transient(trial.signal.aborted ? trial.signal.reason : error, received);
-      const after = error instanceof UpstreamHttpError ? error.retryAfterMs : undefined;
-      if (error instanceof UpstreamHttpError && after !== undefined && after > 0 && !trial.signal.aborted) {
-        // A valid decimal delay can exceed safe millisecond arithmetic. Hold
-        // this endpoint for the rest of the task rather than clearing it.
-        const until = Number.isSafeInteger(after) ? performance.now() + after : Infinity;
-        if (until > (this.waits.get(key)?.until ?? 0))
-          this.waits.set(key, {until, status:error.status, rateLimited:error.rateLimited});
-      }
+      const http = error instanceof UpstreamHttpError && !trial.signal.aborted ? error : undefined;
+      const hold = http && this.policy.record(current,http);
+      const after = hold ? Math.max(1,hold.until-performance.now()) : http?.retryAfterMs;
       const wait = Math.max(100, after ?? 0);
-      if (!first || !reason || (policy === "license" && reason === "HTTP 429") || stats.redirects ||
+      if (http?.coreHoldMs || !first || !reason || (policy === "license" && reason === "HTTP 429") || stats.redirects ||
           !Number.isFinite(wait) || wait > 2000 || performance.now() + wait >= this.end) {
         if (after !== undefined && after > 0) stats.waitSeconds = seconds(after);
         throw error;
@@ -141,6 +221,7 @@ export class WebRead {
           this.check();
         } while (performance.now() < ready);
       } finally { clearTimeout(timer); }
+      this.policy.beginCall(); // the internal retry consumed any earlier short hold
       return this.get(endpoint, (next, observer) => {
         stats.retry = reason;
         return read(next, observer);

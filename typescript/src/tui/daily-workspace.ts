@@ -294,11 +294,11 @@ export class DailyWorkspace {
     const final=records.filter(e=>(e.type==='model.turn_settled'||e.type==='repository.overview')&&typeof e.text==='string').at(-1);
     const task=records.find(e=>e.type==='run.started')?.task;
     const status=records.find(e=>e.type==='run.terminal')?.status;
-    const evidence=typeof task==='string'?activity.comparison(task,status):undefined;
+    const evidence=typeof task==='string'?activity.evidence(task,status):undefined;
     const bindings=typeof task==='string'?skillDetails(decodeTaskInput(task)):[];
-    const header=['REPLAY · view only',activity.settledSummary,...(evidence?[evidence]:[]),...bindings];
+    const header=['REPLAY · view only',activity.settledSummary,...(evidence?[evidence.text]:[]),...bindings];
     const partial=status==='model_error'||status==='incomplete'||status==='cancelled';
-    const response=partial?'Partial response · '+status+' · :details':'Final response';
+    const response=partial?'Partial response · '+status+' · :details':evidence?'Model response':'Final response';
     view.lines=[...header,...activity.lines];
     view.copyLines=()=>[...header,...activity.copyLines,...(final?[response]:[])];
     if(final){view.lines.push(response);view.assistantText=String(final.text);}
@@ -320,8 +320,8 @@ export class DailyWorkspace {
   const activity=this.activityEntry && this.activities.get(this.activityEntry);
   activity?.seal();
   if(activity&&this.activityEntry)this.activityEntry.text=activity.settledSummary;
-  const evidence=(activity??new ToolActivity(result.runId)).comparison(this.task,result.status);
-  if(evidence)this.entries.push({role:'Notice',status:'Comparison',text:evidence});
+  const evidence=(activity??new ToolActivity(result.runId)).evidence(this.task,result.status);
+  if(evidence)this.entries.push({role:'Notice',status:evidence.title,text:evidence.text});
   if(result.status!=='completed' && result.toolCalls>0 &&
     !(activity?.runId===result.runId && activity.confirmedReadOnly(result.toolCalls))){
    this.entries.push({role:'Notice',status:'Check prior effects',text:`${result.toolCalls} admitted tool call(s). Inspect :replay ${result.runId} and the workspace before submitting another task. Pan has not retried these actions.`});

@@ -29,8 +29,9 @@ for (const prompt of [original, '帮我查查许可证 https://github.com/cli/cl
 assert.deepEqual(repositoryQuestion('/repo https://github.com/cli/cli.git'), {slug:'cli/cli'});
 const observed = [];
 const fixtureBytes = Buffer.from('Fixture License v12.8\nUse under the terms printed by this test.');
+let limited = true;
 const fixture = createWebFetch({mode: () => 'native-macos-public', githubProxy:false,
-  repository: async (slug, part) => { observed.push([slug,part]); throw new UpstreamHttpError(403,true); },
+  repository: async (slug, part) => { observed.push([slug,part]); throw new UpstreamHttpError(403,limited); },
   document: async url => {observed.push(url.href); return {text:fixtureBytes.toString(), finalUrl:url.href, transport:'fixture'};}});
 const call = (tool, url) => tool.execute({arguments:{url}, toolCallId:'source', signal:signal()});
 const api = 'https://api.github.com/repos/other/repository';
@@ -40,12 +41,27 @@ assert.equal(contents.untrustedDocument, fixtureBytes.toString());
 assert.equal(contents.source, 'https://raw.githubusercontent.com/other/repository/HEAD/LICENSE');
 assert.match(contents.notice,/403.*rate limited/);
 assert.deepEqual(observed, [['other/repository','license'],contents.source]);
+limited = false;
 for (const [url, part] of [[api, 'metadata'],[api+'/readme','readme'],['https://github.com/other/repository.git','metadata']]) {
   observed.length = 0;
   const result = await call(fixture, url);
   assert.ok(result.isError);
   assert.match(result.content[0].text,/403/);
   assert.deepEqual(observed, [['other/repository',part]]);
+}
+
+limited = true;
+for (const [url,part] of [[api,'metadata'],[api+'/readme','readme'],['https://github.com/other/repository.git','metadata']]) {
+  observed.length = 0;
+  const reply = await call(fixture,url);
+  if (url===api) {
+    assert.equal(reply.failure.code,'rate_limited');
+    assert.deepEqual(observed,[['other/repository',part]]);
+  } else {
+    const raw='https://raw.githubusercontent.com/other/repository/HEAD/README.md';
+    assert.equal(JSON.parse(reply.content[0].text).source,raw);
+    assert.deepEqual(observed,[['other/repository',part],raw]);
+  }
 }
 
 // The fixture substitutes the TCP peer only in this process. Real HTTP parsing,

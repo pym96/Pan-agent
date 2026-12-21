@@ -18,7 +18,7 @@ const usage = "Use /repo https://github.com/OWNER/REPO with the public repositor
 const codingVerb = /(?:^|\b(?:please|kindly|can you|could you|would you|help me|want you to|and|then|use it to)\s+)(?:implement|fix|refactor|build|create|add|modify|update|edit|write|save|remove|delete|install|clone|run|execute|test|patch|port|integrate|replace|commit)\b/i;
 const chineseCoding = /(?:^|请|帮我|然后|并且|并)(?:在本地|在当前项目|用它)?(?:实现|修复|重构|编写|修改|创建|安装|克隆|删除|运行|添加)/;
 const overviewWords = /\b(?:overview|summari[sz]e|summary|describe|explain|review|tell me about|tell me more|how about|what about|what (?:is|does)|what can you tell me|thoughts on)\b|介绍|总结|概述|分析|怎么看|怎么样|做什么|是干什么/i;
-const questionWords = /许可证|授權條款|許可證|开源协议|授权协议|^(?:what|how|where|when|why|who|which|does|is|are|has|can|could|would|should)\b|[?？]|[吗么]|如何|是否|为什么/i;
+const questionWords = /许可证|授權條款|許可證|开源协议|授权协议|^(?:what|how|where|when|why|who|which|does|is|are|has|can|could|would|should)\b|[?？]|[吗么呢]|有没有|能否|如何|是否|为什么/i;
 
 // Normalize how the overview is requested, then match its subject. Any remaining
 // topic (license, API behavior, etc.) belongs to the model's read-only turn.
@@ -322,7 +322,8 @@ export interface RepositoryResult extends KernelRunResult {
   readonly failureCode?: ReturnType<typeof publicReadError> | "transport_timeout";
 }
 export async function repositoryOverview(question: RepositoryQuestion, mode: unknown, read: RepositoryRead,
-    cancelled: AbortSignal, proxy: boolean): Promise<RepositoryResult> {
+    cancelled: AbortSignal, proxy: boolean,
+    onThrottle?: (throttle:UpstreamHttpError, metadata?:string) => void): Promise<RepositoryResult> {
   let requests = 0;
   const result = (status: KernelRunResult["status"], reason: string, finalText: string): RepositoryResult =>
     ({status, reason, finalText, modelCalls: 0, toolCalls: 0, usage: EMPTY_USAGE, requests});
@@ -345,6 +346,7 @@ export async function repositoryOverview(question: RepositoryQuestion, mode: unk
     read(slug, part, signal).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
   });
   const lines: string[] = [];
+  let validated: string | undefined;
   try {
     const metadata = JSON.parse((await get("metadata")).toString("utf8"));
     if (metadata?.private !== false || typeof metadata.full_name !== "string" || metadata.full_name.toLowerCase() !== slug.toLowerCase())
@@ -358,6 +360,7 @@ export async function repositoryOverview(question: RepositoryQuestion, mode: unk
     if (license) lines.push("License: " + license);
     if (Number.isSafeInteger(metadata.stargazers_count) && metadata.stargazers_count >= 0)
       lines.push("Stars: " + metadata.stargazers_count);
+    validated = lines.join("\n");
     lines.push("README: " + source + "/readme");
     try {
       lines.push(readmeExcerpt(await get("readme")));
@@ -368,6 +371,7 @@ export async function repositoryOverview(question: RepositoryQuestion, mode: unk
     return cancelled.aborted ? stop() : result("completed", "public_repository_overview", lines.join("\n"));
   } catch (error) {
     if (cancelled.aborted) return stop();
+    if (error instanceof UpstreamHttpError && error.rateLimited) onThrottle?.(error,validated);
     if (!lines.length) lines.push("Metadata: " + source);
     lines.push(signal.aborted ? "Repository read timed out. Check the network and try again." : failure(error, proxy));
     return {...result("incomplete", "repository_read_failed", lines.join("\n")),

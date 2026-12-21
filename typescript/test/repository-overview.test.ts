@@ -408,12 +408,13 @@ test("PAGE-1 successful windows are reused only within a task, with progress, bu
   t.after(()=>session.close());
   const page=(id:string,url=api, offset?:number)=>response(call("web_fetch",{url,...(offset===undefined?{}:{offset})},{id}),{stopReason:"tool_calls"});
   const query1=api+"?a=1&a=2",query2=api+"?a=2&a=1";
-  faux.setResponses([...Array.from({length:7},(_,i)=>page("first-"+i,api,i%2?0:undefined)),
+  faux.setResponses([...Array.from({length:3},(_,i)=>page("first-"+i,api,i%2?0:undefined)),
     context=>{
       const last=context.messages.at(-1);
       assert.ok(last?.role==="tool_result"&&last.content[0]?.type==="text");
       return page("next",api,JSON.parse(last.content[0].text).nextOffset);
-    },page("again",api,12000),page("transient",query1),page("retry",query1),page("distinct",query2),page("repeat",query1),response("done"),
+    },page("again",api,12000),page("first-3",api,0),page("first-4"),page("transient",query1),page("retry",query1),
+    page("first-5",api,0),page("first-6"),page("distinct",query2),page("repeat",query1),response("done"),
     page("fresh",api,12000),response("done")]);
   const result=await session.runTask("Which examples does "+url+" show?");
   assert.equal(result.toolCalls,13);
@@ -424,7 +425,7 @@ test("PAGE-1 successful windows are reused only within a task, with progress, bu
     const rows=selected.flatMap(e=>[archive.find(r=>r.type==="tool.started" && r.toolCallId===e.toolCallId)!,e]);
     return ToolActivity.replay([archive.find(e=>e.type==="run.started")!,...rows,archive.find(e=>e.type==="run.terminal")!],result.runId);
   };
-  const [first,repeat,next,again,wrongURL]=[events[0]!,events[1]!,events[7]!,events[8]!,events[12]!];
+  const [first,repeat,next,again,wrongURL]=[events[0]!,events[1]!,events[3]!,events[4]!,events[12]!];
   for(const view of [project(repeat),project(first,again),project(next,repeat),project(first,wrongURL),
      project({...first,pageOffset:undefined},repeat),project({...first,pageOffset:42},repeat),
      project({...first,details:{}},repeat),project(first,{...repeat,text:String(repeat.text).replace("Already","Fake")})]){
@@ -437,13 +438,13 @@ test("PAGE-1 successful windows are reused only within a task, with progress, bu
   assert.equal(next.pageOffset,12000);
   assert.equal(repeat.pageOffset,undefined);
   assert.deepEqual(upstream,["README","README",query1+" 0",query1+" 0",query1+" 0",query2+" 0"]);
-  assert.match(project(events[9]!).lines[0]!,/attempts=2.*retry after HTTP 503.*Error/);
+  assert.match(project(events[7]!).lines[0]!,/attempts=2.*retry after HTTP 503.*Error/);
   const results=faux.state.requests.at(-1)!.context.messages.filter(m=>m.role==="tool_result");
   const block=(n:number)=>{const content=results[n]!.content[0];assert.ok(content?.type==="text");return content.text;};
   assert.equal(JSON.parse(block(0)).untrustedDocument.length,12000);
-  for(let i=1;i<7;i++){assert.equal(JSON.parse(block(i)).nextOffset,12000);assert.match(block(i),/already/i);assert.ok(block(i).length<1000);}
-  assert.equal(JSON.parse(block(7)).untrustedDocument,"tail 2");assert.match(block(8),/end/i);
-  assert.equal(results[9]!.isError,true);assert.equal(JSON.parse(block(10)).untrustedDocument,"?a=1&a=2");
+  for(const i of [1,2,5,6,9,10]){assert.equal(JSON.parse(block(i)).nextOffset,12000);assert.match(block(i),/already/i);assert.ok(block(i).length<1000);}
+  assert.equal(JSON.parse(block(3)).untrustedDocument,"tail 2");assert.match(block(4),/end/i);
+  assert.equal(results[7]!.isError,true);assert.equal(JSON.parse(block(8)).untrustedDocument,"?a=1&a=2");
   assert.equal(JSON.parse(block(11)).untrustedDocument,"?a=2&a=1");assert.match(block(12),/already/i);
   assert.equal((await session.runTask("Read "+api)).status,"completed");
   assert.equal(upstream.length,7);
@@ -658,4 +659,44 @@ test("FLOW-1 URL boundaries preserve nested and Unicode queries without admittin
     assert.deepEqual(tools.map(t=>t.name).sort(),attached?["web_fetch"]:["read","web_fetch"]);
     assert.deepEqual(messages.slice(-3).map(m=>m.role==="tool_result"&&m.isError),[false,true,true]);
   }
+});
+
+test("PROGRESS1 Chinese repo questions confine tools and stop repeated failures with paired results",async t=>{
+  const root=await mkdtemp(join(tmpdir(),"pan-progress-"));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const store=await RunArchiveStore.open(join(root,"memory"));
+  const {adapter,faux}=scriptedAdapter();
+  let mutations=0, reads=0;
+  const {createWebFetch}=await import("../src/tools/web-fetch.ts");
+  const read:RepositoryRead=async()=>{reads++;throw new UpstreamHttpError(404);};
+  const web=createWebFetch({mode:()=>"native-macos-public",githubProxy:false,repository:read,document:async()=>assert.fail()});
+  const unsafe=["bash","write","edit"].map(name=>({name,description:"test",parameters:{},validate:(value:Record<string,never>)=>({ok:true as const,value}),
+    execute:async()=>{mutations++;return {content:[{type:"text" as const,text:"unsafe"}]};}}));
+  const session=new GeneralAgentSession({kernel:"native",adapter,tools:[web,...unsafe],systemPrompt:"Read.",repository:{native:true,proxy:false,read},
+    memory:{archiveStore:store,runbook:async()=>({content:"",revision:"sha256:"+"0".repeat(64)})},
+    executionBoundary:{identity:{executionMode:"native-macos-public"},async start(){},async stop(){},cancel(){}}});
+  t.after(()=>session.close());
+  const prompt="https://github.com/example/skills 我自己的skills有没有体现写作哲学呢";
+  for(const suffix of ["","？"]){
+    const before=reads;
+    const task=prompt+suffix;
+    assert.deepEqual(repositoryQuestion(task),{modelRead:true});
+    const forged=["sleep 60","git clone repo","curl url","write","edit"].map((command,i)=>
+      call(i<3?"bash":command,{command},{id:"forged"+suffix+i}));
+    faux.setResponses([response(forged,{stopReason:"tool_calls"}),...Array.from({length:10},(_,i)=>
+      response(call("web_fetch",{url,...i%2?{offset:0}:{}},{id:"repeat"+suffix+i}),{stopReason:"tool_calls"}))]);
+    const r=await session.runTask(task);
+    assert.equal(r.reason,"no_read_progress");
+    assert.equal(reads-before,2);
+    assert.equal(mutations,0);
+    assert.ok(r.modelCalls<=5);
+    assert.deepEqual(faux.state.requests.at(-1)!.context.tools.map(t=>t.name),["web_fetch"]);
+    const events=await store.readArchive(r.runId);
+    const ids=(type:string)=>events.filter(e=>e.type===type).map(e=>e.toolCallId);
+    assert.deepEqual(ids("tool.started"),ids("tool.settled"));
+    assert.match(JSON.stringify(events),/repeated_read/);
+  }
+  faux.setResponses([response(call("write",{value:"ok"},{id:"authorized"}),{stopReason:"tool_calls"}),response("done")]);
+  assert.equal((await session.runTask("Edit notes.md using "+url)).status,"completed");
+  assert.equal(mutations,1);
 });

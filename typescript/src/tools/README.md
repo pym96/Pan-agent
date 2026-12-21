@@ -14,4 +14,14 @@ The minimum pause is 100 ms. Pan honors valid Retry-After delta seconds or HTTP 
 
 For the [macOS GitHub VPN path](../../README.md), [system proxy discovery](../sandbox/native/system-proxy.ts) distinguishes an explicit disabled snapshot from missing, conflicting or unsupported settings. Each numeric route check has a 1.5-second timeout within the current read deadline. The [native document reader](../sandbox/native/network.ts) verifies the selected peer and uses the original hostname for TLS. Only the observed network and cached host route formats with an IPv4 gateway are recognized. Other tunnel configurations may still require a supported proxy or ordinary public DNS. The generic broker cannot select the VPN path.
 
-Repository overviews keep their separate two-request limit. A GitHub API license 403/429 selects the existing raw license fallback directly. Neither a fallback nor an overview gets its own retry.
+A GitHub API license 403/429 selects the existing raw license fallback directly. Neither a fallback nor an overview gets its own retry.
+
+### Task recovery for GitHub reads
+
+[The native reader](../sandbox/native/network.ts) checks the actual HTTPS target and [GitHub rate-limit headers](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). On a 403 or 429, one remaining-count header of `0` and an absent or `core` resource establish exhaustion. The task holds other `api.github.com/repos` and `/repositories` paths, including redirects and queries across repositories. It leaves search, GraphQL, the raw host and other origins independent. Classification ignores path case and decodes percent escapes. Actual request URLs and page identities stay intact.
+
+The wait uses the later of a future reset (epoch seconds) and a valid Retry-After. A missing, duplicate, stale or malformed reset uses a local 60-second hold. Pan bounds shared header delays to one day of plausible clock range for the hourly quota. It treats later reset dates as invalid and honors longer Retry-After values only for the exact endpoint. Holds use monotonic elapsed time and never make a task sleep through exhaustion.
+
+[Web fetch](web-fetch.ts) can use one additional GET for a throttled root or README. Its only target is `https://raw.githubusercontent.com/OWNER/REPO/HEAD/README.md`, through the ordinary public document policy with redirects refused. A scoped comparison must grant the root or the actual raw URL. Success names the source and reports metadata separately. If raw text is unavailable, a validated overview can return its metadata alone. The worst case is three attempts in 15 seconds, including either the metadata read or a transient retry. The separate `/repo` command still has at most two requests and no raw fallback.
+
+The kernel counts unchanged failed reads and page references by URL and offset in read-only tasks. A new validated result clears the counts. Expiry permits another attempt and a fresh task starts empty. Skipped calls stay paired and consume the usual tool budget. If the next model turn repeats the blocked read without progress, the kernel stops with `no_read_progress`.

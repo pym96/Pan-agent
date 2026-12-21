@@ -3,7 +3,7 @@ import { decodeTaskInput } from '../input/task-envelope.ts';
 import type { JsonObject, ToolOutcome, ToolResult } from '../protocol/canonical-protocol.ts';
 import { documentUrl, githubVpnOrigin } from '../sandbox/native/network.ts';
 import { readSummary, toolSuccess, validatePageHistory, validateToolOutcome } from '../protocol/tool-outcome.ts';
-import { repositoryQuestion } from '../runtime/repository-overview.ts';
+import { repositoryQuestion, type RepositoryQuestion } from '../runtime/repository-overview.ts';
 import { terminalText } from './daily-editor.ts';
 
 type Failure = Extract<ToolOutcome,{kind:'failure'}>;
@@ -32,6 +32,7 @@ function validCause(name: string, {code,category,effect}: Failure): boolean {
  if(category==='upstream'||category==='transport'||code==='synthetic_dns'||code==='destination_denied'||code==='document_denied')return name==='web_fetch';
  if(code==='invalid_output' && (mutating||name==='bash'))return effect==='unknown';
  if(code==='edit_conflict')return name==='edit' && effect==='none';
+ if(code==='repeated_read')return name==='web_fetch';
  if(code==='repeated_missing')return name==='read';
  if(code==='file_error'||code==='file_not_found'||code==='unsupported_target')return name==='read'||mutating;
  if(code==='scope_denied')return name==='read'||name==='web_fetch';
@@ -267,7 +268,9 @@ export class ToolActivity {
  }
  // Render once at settlement. Never scan past calls on a streaming redraw.
  get settledSummary(): string {
-  if(this.invalid||(!this.failed&&!this.unverified))return this.summary;
+  if(this.invalid)return this.summary;
+  const degraded = this.calls.find(c=>!c.malformed && c.readSummary?.degradation)?.readSummary?.degradation;
+  if(!this.failed&&!this.unverified)return degraded ? this.outcomes+' · '+degraded+' · :details' : this.summary;
   let primary:Failure|undefined,waitSeconds:number|undefined;
   let name='',laterResult=false,uncertain=false;
   for(const call of this.calls){
@@ -282,11 +285,26 @@ export class ToolActivity {
     ? `${primary.code==='rate_limited'?'Upstream rate limit reached.':primary.explanation} Wait at least ${waitSeconds}s.`
     : primary?(laterResult?'Earlier attempt: ':'')+guidance(primary):'Diagnostic unavailable.';
   const caution=uncertain && (!primary || primary.effect==='none')?' Verify effects before retrying.':!primary?' Check prior effects.':'';
-  return this.outcomes+' · '+reason+caution+' · :details';
+  return this.outcomes+' · '+(degraded?degraded+' · ':'')+reason+caution+' · :details';
  }
- comparison(task: string, status: unknown): string | undefined {
-  const scope=repositoryQuestion(task)?.comparison;
-  if(!scope)return;
+ evidence(task:string, status:unknown) {
+  const question=repositoryQuestion(task);
+  if(!question?.modelRead)return;
+  if(question.comparison){
+   const text=this.comparison(task,status,question.comparison);
+   return text?{title:"Comparison",text}:undefined;
+  }
+  // A model can finish without retrieving its sources. Never derive a
+  // document count or evidence completeness from the answer it wrote.
+  const reads=this.calls.filter(call=>call.name==="web_fetch");
+  const title="Public sources";
+  if(this.invalid||reads.some(c=>c.malformed))return {title,text:"Evidence unverified · Check :details."};
+  if(!reads.length)return {title,text:"No public document read · Check :details."};
+  if(!reads.some(c=>c.webTextFrom))return {title,text:"Evidence unavailable · Supply public text or a working URL."};
+  if(reads.some(c=>c.status==="Error"||c.readSummary?.degradation))
+   return {title,text:"Partial evidence · Check source coverage in :details."};
+ }
+ private comparison(task:string,status:unknown,scope:NonNullable<RepositoryQuestion["comparison"]>):string|undefined {
   if(this.invalid)return 'Comparison evidence unverified · Check the source records in :details.';
   const files=new Set<string>(), urls=new Set<string>();
   const decoded=decodeTaskInput(task);
@@ -313,18 +331,19 @@ export class ToolActivity {
   const direct=[...urls].filter(url=>scope.suppliedUrls.has(url)).length;
   const multiple=scope.suppliedUrls.size>1;
   const missingLocal=local<total;
-  const overviewOnly=urls.size>0 && [...urls].every(url=>/^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/?$/.test(url));
+  const degraded=this.calls.some(call=>!call.malformed && call.readSummary?.degradation);
+  const overviewOnly=!degraded && urls.size>0 && [...urls].every(url=>/^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/?$/.test(url));
   const missingWeb=scope.suppliedUrls.size>0 && (!urls.size || multiple&&direct<scope.suppliedUrls.size);
   if(skills && !scope.suppliedUrls.size)return "Skill snapshots "+local+"/"+total+
     (missingLocal?" · Supply missing skill text.":" · Inspect sources in :details.");
 
-  if(!overviewOnly&&!skills&&!missingLocal&&!missingWeb&&!this.failed&&!this.unverified&&status==='completed')return;
+  if(!degraded&&!overviewOnly&&!skills&&!missingLocal&&!missingWeb&&!this.failed&&!this.unverified&&status==='completed')return;
   const missing=(attempts:number,errors:number)=>!attempts?'not attempted':attempts===errors?'failed':'no verified text';
   const left=skills?`Skill snapshots ${local}/${total}`:snapshots?`${local}/${total} snapshots with text`:local?`Local text ${local}/${total}`:'Local read '+missing(localAttempts,localErrors);
   const right=!urls.size?'Web fetch '+missing(webAttempts,webErrors)
    :multiple?`Web text from ${direct}/${scope.suppliedUrls.size} supplied URLs`+(urls.size>direct?' and related endpoints':'')
    :'Web text received';
-  const label=!local&&!urls.size?'Evidence unavailable':missingLocal||missingWeb||overviewOnly?'Partial evidence':'Source retrieval';
+  const label=!local&&!urls.size?'Evidence unavailable':missingLocal||missingWeb||overviewOnly||degraded?'Partial evidence':'Source retrieval';
   const next=missingLocal&&missingWeb?'Supply local and public text.':missingLocal?'Supply missing local files or text.'
    :missingWeb?'Supply public text or a working URL.':'Check source coverage in :details.';
   if(overviewOnly)return [label,left,right+" (repository overview only)",

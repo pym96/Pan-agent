@@ -13,6 +13,7 @@ const errors = {
   approval_unavailable: ["policy", "ask_operator", "This action requires approval."],
   approval_invalidated: ["policy", "ask_operator", "Authorization is no longer valid."],
   file_not_found: ["resource", "ask_for_path", "File missing. Ask for the correct path or contents before trying again."],
+  repeated_read: ["resource", "stop", "No new evidence. Read skipped. Answer from earlier sources and state what is missing."],
   repeated_missing: ["resource", "ask_for_path", "Earlier missing file unchanged. Read skipped. Ask for the path or contents."],
   unsupported_target: ["resource", "check_target", "Target rejected. Use a permitted regular file."],
   file_error: ["resource", "check_target", "File operation failed. Check access and target."],
@@ -81,9 +82,72 @@ export type ReadEvidence = {
   redirects?: number;
   retry?: typeof retries[number];
   fallback?: 403 | 429;
+  readme?: {
+    raw:string; status:number; metadata:boolean; held?:true; apiWait?:number;
+    failure?:ToolErrorCode | "prior" | "skipped";
+  };
   waitSeconds?: number;
   deferred?: true;
 };
+
+type ReadmeRecovery = NonNullable<ReadEvidence["readme"]>;
+export function readmeNotice(r:ReadmeRecovery) {
+  const reason = "GitHub API HTTP " + r.status + (r.held ? " prior wait" : " rate limit");
+  const source = r.failure === "prior" ? "Use earlier raw README" : r.failure ?
+    "Raw README unavailable (" + r.failure + ")" : "Using default-branch README.md";
+  return reason + ". " + source + ". " + (r.metadata ? "Metadata retained." : "Metadata unavailable.") +
+    (r.apiWait ? " API wait at least " + r.apiWait + "s." : "");
+}
+
+// A repository read has two separate outcomes. Metadata may be valid even
+// when the fallback failed. A held target is never an HTTP attempt.
+function readmeSummary(result:ToolResult, receipt:ReadEvidence, r:ReadmeRecovery) {
+  const {attempts,sent,retry,redirects,deferred,waitSeconds} = receipt;
+  requireOutput(r && typeof r === "object" && Object.keys(r).every(k=>
+    ["raw","status","metadata","held","apiWait","failure"].includes(k)));
+  const {raw,status,metadata,held,apiWait,failure} = r;
+  const slug = typeof raw === "string" &&
+    /^https:\/\/raw\.githubusercontent\.com\/([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?\/[a-zA-Z0-9_.-]{1,100})\/HEAD\/README\.md$/.exec(raw)?.[1];
+  const skipped = failure === "prior" || failure === "skipped";
+  const upstream = failure === "http_error" || failure === "http_forbidden" || failure === "rate_limited";
+  const api = Number(metadata) + Number(!held);
+  const rawAttempt = Number(!skipped && !deferred);
+  requireOutput(slug && new URL(raw).href === raw && (status===403 || status===429) && typeof metadata==="boolean"
+    && (held===undefined || held===true && apiWait)
+    && (apiWait===undefined || count(apiWait) && apiWait>0)
+    && (failure===undefined || skipped || upstream || ["transport_refused","transport_timeout","transport_error",
+      "proxy_failed","document_denied","synthetic_dns","destination_denied","cancelled"].includes(failure))
+    && (retry===undefined || !metadata && !held && retries.includes(retry))
+    && (redirects===undefined || redirects===1 && failure==="destination_denied")
+    && (deferred===undefined || deferred===true && waitSeconds)
+    && (waitSeconds===undefined || upstream && count(waitSeconds) && waitSeconds>0)
+    && attempts===api + Number(!!retry) + rawAttempt
+    && (sent===undefined || count(sent) && sent<=attempts && sent>=api + Number(!!retry?.startsWith("HTTP ")) +
+      Number(!!redirects || !failure || upstream && !deferred))
+    && result.outcome?.effect==="none");
+  const metadataSource = "https://api.github.com/repos/" + slug;
+  if (result.outcome.kind==="success") {
+    const block = result.content[0];
+    requireOutput(result.outcome.data.kind==="web_fetch" && block?.type==="text");
+    const page = JSON.parse(block.text);
+    const root = "https://github.com/" + slug;
+    requireOutput((page.requestedUrl===metadataSource+"/readme" && !metadata ||
+      typeof page.requestedUrl==="string" && page.requestedUrl.replace(/\/$/,"").replace(/\.git$/i,"")===root)
+      && page.retry===retry && page.attempts===attempts && page.sent===sent
+      && page.notice===readmeNotice(r) && page.source===(failure ? metadataSource : raw)
+      && (!failure || metadata && !page.truncated && page.untrustedDocument.includes("Metadata: "+metadataSource))
+      && page.scope===undefined && page.untrustedDocument.trim()
+      && (metadata && !failure ? typeof page.untrustedMetadata==="string" &&
+        page.untrustedMetadata.includes("Metadata: "+metadataSource) : page.untrustedMetadata===undefined));
+  } else requireOutput(failure && result.outcome.code===(skipped ? "rate_limited" : failure));
+  const text = ["attempts="+attempts, sent!==undefined && "GETs="+sent, retry && "retry after "+retry,
+    "README fallback", raw, readmeNotice(r), deferred && "prior wait active",waitSeconds && "wait at least "+waitSeconds+"s"]
+    .filter(Boolean).join(" · ");
+  let degradation = metadata ? "Using raw README" : "Raw README · metadata unavailable";
+  if (failure) degradation = !result.isError ? "Metadata only" :
+    failure==="prior" ? "Earlier README available" : "README unavailable";
+  return {text,waitSeconds,degradation};
+}
 
 // Only these typed fields may reach model diagnostics and replay. Missing
 // receipts are normal in older archives. Reject contradictory new records.
@@ -91,10 +155,17 @@ export function readSummary(result: ToolResult) {
   const receipt = (result.details as JsonObject | undefined)?.webRead;
   if (receipt === undefined || result.toolName !== "web_fetch" || !result.outcome) return;
   requireOutput(receipt && typeof receipt === "object" && !Array.isArray(receipt));
-  const {attempts, sent, retry, redirects, fallback, waitSeconds, deferred} = receipt as ReadEvidence;
+  const evidence = receipt as ReadEvidence;
+  if (evidence.readme !== undefined) {
+    requireOutput(Object.keys(receipt).every(k=>["attempts","sent","retry","redirects","waitSeconds","deferred","readme"].includes(k)));
+    return readmeSummary(result,evidence,evidence.readme);
+  }
+  const {attempts, sent, retry, redirects, fallback, waitSeconds, deferred} = evidence;
   const outcome = result.outcome;
   const upstream = outcome.kind === "failure" && outcome.category === "upstream";
   requireOutput(Object.keys(receipt).every(k=>["attempts","sent","retry","redirects","fallback","waitSeconds","deferred"].includes(k))
+    && (outcome.kind!=="failure" || outcome.code!=="repeated_read" ||
+        attempts===0 && sent===0 && !deferred && !waitSeconds)
     && count(attempts) && attempts <= 3 && (attempts > 0 || result.isError)
     && (attempts !== 3 || !!retry && !!fallback)
     && (retry === undefined || attempts >= 2 && retries.includes(retry))
@@ -102,7 +173,7 @@ export function readSummary(result: ToolResult) {
     && (redirects === undefined || !fallback && count(redirects) && redirects > 0 && redirects <= 6)
     && (deferred === undefined || deferred === true && !!waitSeconds && !fallback)
     && (attempts !== 0 || outcome.kind === "failure" &&
-        (deferred || ["cancelled","permission_denied","transport_timeout"].includes(outcome.code)))
+        (deferred || ["cancelled","permission_denied","transport_timeout","repeated_read"].includes(outcome.code)))
     && (sent === undefined || count(sent) && (result.isError || sent > 0) && sent >= (redirects ?? 0) && sent <= attempts + (redirects ?? 0))
     && (waitSeconds === undefined || upstream && count(waitSeconds) && waitSeconds > 0)
     && outcome.effect === "none");
@@ -132,7 +203,7 @@ export function readSummary(result: ToolResult) {
     retry && "retry after " + retry, fallback && "LICENSE fallback after HTTP " + fallback,
     redirects && "redirects=" + redirects, deferred && "prior wait active", waitSeconds !== undefined && "wait at least " + waitSeconds + "s"]
     .filter(Boolean).join(" · ");
-  return {text, waitSeconds};
+  return {text, waitSeconds, degradation:undefined};
 }
 
 export function bashResultText(stdout: string, stderr: string, status: string, code: number | null, signal: string | null): string {
@@ -223,6 +294,11 @@ export function validatePageHistory(result: ToolResult, args: JsonObject, refere
   else {
     requireOutput(JSON.parse(block.text).requestedUrl === url);
     references.set(key, pageReferenceText(url, offset, data.nextOffset, data.truncated));
+    const recovery = ((result.details as JsonObject | undefined)?.webRead as ReadEvidence | undefined)?.readme;
+    if (recovery && !recovery.failure) {
+      readSummary(result); // validate source provenance before indexing the raw alias
+      references.set(JSON.stringify([recovery.raw,offset]), pageReferenceText(recovery.raw,offset,data.nextOffset,false));
+    }
   }
 }
 

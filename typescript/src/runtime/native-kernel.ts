@@ -1,3 +1,4 @@
+import { taskRecovery } from "../tools/web-recovery.ts";
 import { toolFailure, toolSuccess, type ToolErrorCode } from "../protocol/tool-outcome.ts";
 import { BudgetLedger, type AdmissionFactory } from "../execution/admission.ts";
 import type { NativeCheckpoint, CheckpointSink } from "./checkpoint.ts";
@@ -161,13 +162,21 @@ export class NativeKernel implements AgentKernel {
             providerFormat: this.adapter.checkpoint!.format, providerState: await this.adapter.checkpoint!.exportState(),
             messages: structuredClone(this.messages), ...counts(), usage: structuredClone(usage), next,
         });
+        const recovery = request.toolNames?.includes("web_fetch") ? taskRecovery(controller.signal) : undefined;
+        let blocked = false;
         const settle = async (call: ToolCall, reused?: ToolResultMessage) => {
             if (!reused) {
                 await request.onObservation({type:"tool.started",runId:request.runId,toolCallId:call.id,toolName:call.name,arguments:call.name === "web_fetch" ? {url:"[see settled source]"} : call.arguments});
                 if (controller.signal.aborted) throw new Error("operator_cancelled");
             }
             await admission.check();
-            const result = reused ?? await this.executeTool(call, controller.signal, tools);
+            // Keep every admitted call paired, even within a batch. After a
+            // skipped read the provider gets one chance to answer or move on.
+            const skip = !reused && recovery?.blocked(call);
+            const result = reused ?? (skip ? {...this.errorResult(call,"repeated_read"),details:{webRead:{attempts:0,sent:0}}}
+                : await this.executeTool(call, controller.signal, tools));
+            if (skip) blocked = true;
+            else if (recovery?.settled(call,result)) blocked = false;
             await this.checkpoint?.settled?.(result);
             this.messages.push(result);
             if (!reused) {
@@ -282,6 +291,8 @@ export class NativeKernel implements AgentKernel {
 				}
 				
 
+                const finalChance = blocked;
+                blocked = false;
                 if (calls.length === 1 && this.checkpoint?.pending) await this.checkpoint.pending(await snapshot("pending_tool"));
                 for (const call of calls) {
                     if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
@@ -290,6 +301,10 @@ export class NativeKernel implements AgentKernel {
                     if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
                 }
                 await admission.settle(toolTicket);
+                if (finalChance && blocked) {
+                    finalText = "Stopped repeated reads. Use the earlier evidence or supply the missing source.";
+                    return terminal("incomplete","no_read_progress");
+                }
                 if (this.checkpoint && this.adapter.checkpoint) await this.checkpoint.commit(await snapshot("model_exchange"));
 			}
 		} catch (error) {

@@ -197,7 +197,12 @@ test("ROUTE1 RETRY1 real HTTP parser, DNS revalidation and no retry past respons
   const requests:string[]=[];
   const server=createServer((req,res)=>{
     requests.push(req.url!);
-    if(req.url==="/partial") {
+    if(req.url==="/repos/example/docs"){
+      res.writeHead(403,{"X-RateLimit-Remaining":"0","X-RateLimit-Resource":"core",
+        "X-RateLimit-Reset":String(Math.ceil(Date.now()/1000)+120),"Retry-After":"25"}).end();
+    } else if(req.url==="/repos/example/conflict"){
+      res.writeHead(403,{"X-RateLimit-Remaining":["0","1"],"X-RateLimit-Reset":"9999999999"}).end();
+    } else if(req.url==="/partial") {
       res.writeHead(200,{"Content-Type":"text/plain","Content-Length":"300"});
       res.write("incomplete");
       setImmediate(()=>res.socket?.destroy());
@@ -249,6 +254,27 @@ test("ROUTE1 RETRY1 real HTTP parser, DNS revalidation and no retry past respons
     assert.deepEqual(requests.slice(begin),first==="/entry"?["/entry","/limit"]:["/limit","/entry"]);
     assert.match(JSON.stringify(await request("/limit?")),/received/);
   }
+  // Exercise Node's header parser over that same loopback peer. Only TLS
+  // establishment is stubbed so the reader can address a GitHub HTTPS URL.
+  const secure=tls.connect;
+  tls.connect=((options:tls.ConnectionOptions)=>{
+    const socket=Object.assign(options.socket!,{authorized:true});
+    process.nextTick(()=>socket.emit("secureConnect"));
+    return socket;
+  }) as typeof tls.connect;
+  syncBuiltinESMExports();
+  t.after(()=>{tls.connect=secure;syncBuiltinESMExports();});
+  const signal=new AbortController().signal;
+  const begin=requests.length;
+  const client=createWebFetch({mode,githubProxy:false,
+    repository:(slug,part,s,observe)=>fetchRepositoryPart(slug,part,s,undefined,async()=>["1.1.1.1"],undefined,observe),
+    document:(target,s,offset,observe)=>fetchPublicDocument(target,s,async()=>["1.1.1.1"],{offset,observe})});
+  const prefix="https://api.github.com/repos/";
+  assert.equal((await run(client,prefix+"example/conflict",signal)).failure?.code,"http_forbidden");
+  const limited=await run(client,api,signal);
+  assert.match(JSON.stringify(limited.details),/"waitSeconds":12[01]/);
+  assert.equal((await run(client,prefix+"new/repo/contents/other?ref=head",signal)).failure?.code,"rate_limited");
+  assert.deepEqual(requests.slice(begin),["/repos/example/conflict","/repos/example/docs"]);
 });
 
 test("RETRY1 license rate limit selects the explicit raw fallback immediately", async()=>{
@@ -309,7 +335,7 @@ test("RETRY1 direct waits also guard LICENSE fallback and both directions of REA
     const a=await run(tool,first,signal);
     const b=await run(tool,first===root?api+"/readme":root,signal);
     assert.match(JSON.stringify(first===root?a:b),/metadata retained/);
-    assert.deepEqual(reads,first===root?["metadata","readme"]:["readme","metadata"]);
+    assert.deepEqual(reads,first===root?["metadata","readme",rawReadme]:["readme",rawReadme,"metadata"]);
   }
 });
 
@@ -335,7 +361,7 @@ function vpnFixture(t: import("node:test").TestContext) {
   const platform = (value:string)=>Object.defineProperty(process,"platform",{value});
   const calls = {route:[] as string[], dial:[] as string[], tls:[] as string[], get:[] as string[]};
   const state = {mode:mode(),settings:disabled,settingsWarning:"", ips:[vpnIP,"198.18.0.5"], peer:vpnIP, port:443, authorized:true,
-    route:async (_s:AbortSignal)=>networkRoute, status:[200], redirect:vpnDoc, stderr:""};
+    route:async (_s:AbortSignal)=>networkRoute, headers:{} as Record<string,string>, status:[200], redirect:vpnDoc, stderr:""};
   platform("darwin");
   childProcess.execFile = Object.assign(()=>assert.fail(),{[promisify.custom]:async (file:string,args:string[],options:import("node:child_process").ExecFileOptions)=>{
     assert.equal(options.cwd,"/");
@@ -373,7 +399,7 @@ function vpnFixture(t: import("node:test").TestContext) {
     assert.equal((opts.headers as http.OutgoingHttpHeaders).Host,opts.hostname);
     const request = new EventEmitter();
     const response = Object.assign(Readable.from([Buffer.from("evidence")]),{
-      statusCode:state.status.shift()??200, headers:{"content-type":"text/plain",location:state.redirect}});
+      statusCode:state.status.shift()??200, headers:{"content-type":"text/plain",location:state.redirect,...state.headers}});
     process.nextTick(()=>request.emit("response",response));
     return request;
   }) as typeof http.get;
@@ -559,4 +585,132 @@ test("DENY1 scutil warnings preserve proxy CONNECT and bypass but never authoriz
   assert.deepEqual(connects,[]);
   assert.deepEqual(calls.route,[]);
   assert.deepEqual(calls.get,[]);
+});
+
+const root = "https://github.com/example/docs";
+const rawReadme = "https://raw.githubusercontent.com/example/docs/HEAD/README.md";
+
+test("HEALTH1 public GitHub core quota follows actual HTTPS targets and expires monotonically",async t=>{
+  const advance=clock(t);
+  const {calls,state,read}=vpnFixture(t);
+  const signal=new AbortController().signal;
+  const other="https://api.github.com/repos/other/repo";
+  state.status=[403];
+  state.headers={"x-ratelimit-remaining":"0","x-ratelimit-reset":String(Date.now()/1000+35),"retry-after":"20"};
+  const first=await read(api,signal);
+  assert.equal(first.failure?.code,"rate_limited");
+  assert.match(JSON.stringify(first.details),/"waitSeconds":35/);
+  for(const href of [other,other+"/contents/a?ref=a",other+"/license",api+"?",api+"/issues/1",
+      "https://API.GITHUB.COM:443/%72epos%2Fother%2Frepo",other.replace("repos","REPOS/")]){
+    assert.equal((await read(href,signal)).failure?.code,"rate_limited",href);
+  }
+  assert.equal(calls.get.length,1);
+  state.status=[302];state.redirect=other;
+  assert.equal((await read(vpnDoc,signal)).failure?.code,"rate_limited");
+  assert.equal(calls.get.length,2);
+  for(const href of [vpnDoc,"https://api.github.com/search/repositories?q=demo","https://api.github.com/graphql"])
+    assert.equal((await read(href,signal)).isError,undefined);
+  assert.equal((await read(api)).isError,undefined);
+  await advance(34999);
+  assert.equal((await read(other,signal)).failure?.code,"rate_limited");
+  await advance(1);
+  assert.equal((await read(other,signal)).isError,undefined);
+  assert.equal(calls.get.length,7);
+});
+
+test("HEALTH1 reject false quota hints and use a bounded hold on missing or implausible resets",async t=>{
+  const advance=clock(t);
+  const {state,read,calls}=vpnFixture(t);
+  const other=api+"/contents/test";
+  for(const [href,remaining,resource] of [[api,"1","core"],[api,"0, 1","core"],[api,"0","search"],[vpnDoc,"0","core"]] as const) {
+    const signal=new AbortController().signal;
+    state.status=[403];
+    state.headers={"x-ratelimit-remaining":remaining,"x-ratelimit-reset":String(Date.now()/1000+80),"x-ratelimit-resource":resource};
+    await read(href,signal);
+    assert.equal((await read(other,signal)).isError,undefined);
+  }
+  for(const reset of [undefined,"NaN","9999999999999999999","9, 10",String(Date.now()/1000-10)]) {
+    const signal=new AbortController().signal;
+    state.status=[429];
+    state.headers={"x-ratelimit-remaining":"0",...(reset?{"x-ratelimit-reset":reset}:{})};
+    const before=calls.get.length;
+    await read(api,signal);
+    await advance(59999);
+    assert.equal((await read(other,signal)).failure?.code,"rate_limited");
+    await advance(1);
+    assert.equal((await read(other,signal)).isError,undefined);
+    assert.equal(calls.get.length-before,2);
+  }
+  const signal=new AbortController().signal;
+  state.status=[429];state.headers={"x-ratelimit-remaining":"0","retry-after":"75","x-ratelimit-reset":String(Date.now()/1000+15)};
+  await read(api,signal);
+  await advance(74999);
+  assert.equal((await read(other,signal)).failure?.code,"rate_limited");
+  await advance(1);
+  assert.equal((await read(other,signal)).isError,undefined);
+});
+
+test("FALL1 same-call README, one accepted raw window across aliases, no fallback redirect",async t=>{
+  const advance=clock(t);
+  const {state,read,calls}=vpnFixture(t);
+  state.headers={"x-ratelimit-remaining":"0","x-ratelimit-reset":String(Date.now()/1000+30)};
+  state.status=[403,200];
+  const signal=new AbortController().signal;
+  const first=await read(root,signal);
+  assert.equal(first.isError,undefined,JSON.stringify(first));
+  assert.match(JSON.stringify(first.content),/metadata unavailable/i);
+  assert.match(JSON.stringify(first.content),/HEAD\/README.md/);
+  for(const href of [api+"/readme",rawReadme,root])await read(href,signal);
+  assert.deepEqual(calls.get,["api.github.com","raw.githubusercontent.com"]);
+  await advance(30000);
+  await read(api,signal);
+  assert.equal(calls.get.length,3);
+  state.status=[429,302];state.redirect=vpnDoc;
+  assert.ok((await read(api+"/readme")).isError);
+  assert.equal(calls.get.length,5);
+  state.status=[403];
+  state.headers={};
+  assert.equal((await read(root)).failure?.code,"http_forbidden");
+  assert.equal(calls.get.length,6);
+});
+
+test("FALL1 cancellation and original deadline include the raw read, late text cannot seed a page",async t=>{
+  const advance=clock(t);
+  for(const cancelled of [false,true]){
+    const caller=new AbortController();
+    let finish!:()=>void, active!:AbortSignal;
+    const sends:string[]=[];
+    const tool=createWebFetch({mode,githubProxy:false,
+      repository:async(_,part)=>{sends.push(part);throw new UpstreamHttpError(429);},
+      document:async(target,signal)=>{
+        active=signal;sends.push(target.href);
+        return new Promise(resolve=>{finish=()=>resolve({text:"late",finalUrl:target.href});});
+      }});
+    const task=run(tool,root,caller.signal);
+    await advance(14999);
+    assert.equal(active.aborted,false);
+    if(cancelled)caller.abort();else await advance(1);
+    assert.equal((await task).failure?.code,cancelled?"cancelled":"transport_timeout");
+    assert.ok(active.aborted);
+    finish();await advance(1000);
+    assert.deepEqual(sends,["metadata",rawReadme]);
+  }
+});
+
+test("FALL1 a recovered API can replace an alternate without invalidating accepted raw pages",async t=>{
+  const advance=clock(t);
+  const {state,read,calls}=vpnFixture(t);
+  state.headers={"x-ratelimit-remaining":"0","x-ratelimit-reset":String(Date.now()/1000+5)};
+  state.status=[403,200,200];
+  const signal=new AbortController().signal;
+  const request=()=>read(api+"/readme",signal);
+  assert.match(JSON.stringify((await request()).content),/HEAD\/README.md/);
+  await advance(4999);
+  assert.match(JSON.stringify((await request()).content),/Already read/);
+  await advance(1);
+  const recovered=await request();
+  assert.equal(recovered.isError,undefined);
+  assert.doesNotMatch(JSON.stringify(recovered.content),/Already read|HEAD\/README/);
+  assert.match(JSON.stringify((await read(rawReadme,signal)).content),/Already read/);
+  assert.deepEqual(calls.get,["api.github.com","raw.githubusercontent.com","api.github.com"]);
 });
