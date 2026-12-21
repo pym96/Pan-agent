@@ -1,8 +1,8 @@
 import { decodeTaskInput, maxSkills } from "../input/task-envelope.ts";
-import { documentUrl, Denied, DocumentDenied, ProxyTransportError, UpstreamHttpError, validRepository, type RepositoryPart } from "../sandbox/native/network.ts";
+import { documentUrl, Denied, DocumentDenied, SyntheticDnsDenied, type ObserveRead, ProxyTransportError, UpstreamHttpError, validRepository, type RepositoryPart } from "../sandbox/native/network.ts";
 import { EMPTY_USAGE, type KernelRunResult } from "./agent-kernel.ts";
 
-export type RepositoryRead = (slug: string, part: RepositoryPart, signal: AbortSignal) => Promise<Buffer>;
+export type RepositoryRead = (slug: string, part: RepositoryPart, signal: AbortSignal, observe?: ObserveRead) => Promise<Buffer>;
 interface ComparisonScope {
   readonly skillReview?: true;
   readonly files: ReadonlySet<string>;
@@ -283,6 +283,7 @@ function readmeExcerpt(body: Buffer): string {
 }
 
 function failure(error: unknown, proxy: boolean): string {
+  if (error instanceof SyntheticDnsDenied) return "Synthetic DNS destination denied. Check DNS or the macOS static loopback HTTPS proxy. For a trusted local GitHub proxy, restart with --github-proxy-port PORT.";
   if (error instanceof ProxyTransportError) return "GitHub HTTPS request failed. Check the trusted local proxy port.";
   if (error instanceof Denied) return error.message.includes("redirect")
     ? "GitHub redirected this request. Open the repository in your browser and submit its current root URL."
@@ -299,11 +300,18 @@ function failure(error: unknown, proxy: boolean): string {
 }
 
 export function publicReadError(error: unknown) {
+  if (error instanceof SyntheticDnsDenied) return "synthetic_dns";
+  if (error instanceof ProxyTransportError) return "proxy_failed";
   if (error instanceof DocumentDenied || error instanceof SyntaxError) return "document_denied";
   if (error instanceof Denied) return "destination_denied";
   if (error instanceof UpstreamHttpError) {
     if (error.rateLimited) return "rate_limited";
     return error.status === 403 ? "http_forbidden" : "http_error";
+  }
+  if (error instanceof Error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ECONNREFUSED") return "transport_refused";
+    if (code === "ETIMEDOUT" || error instanceof DOMException && error.name === "TimeoutError") return "transport_timeout";
   }
   return "transport_error";
 }

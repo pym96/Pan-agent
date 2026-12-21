@@ -395,10 +395,11 @@ test("PAGE-1 successful windows are reused only within a task, with progress, bu
   const api="https://api.github.com/repos/"+slug+"/readme";
   const upstream:string[]=[];
   const read:RepositoryRead=async()=>{upstream.push("README");return Buffer.from("x".repeat(12000)+"tail "+upstream.length);};
-  let retry=true;
+  // Exhaust the automatic retry. The next model call must still be able to read this page.
+  let failures=2;
   const web=createWebFetch({mode:()=>"native-linux-public",repository:read,githubProxy:false,document:async (url,_,offset)=>{
     upstream.push(url.href+" "+offset);
-    if(retry){retry=false;throw new UpstreamHttpError(503);}
+    if(failures-- > 0)throw new UpstreamHttpError(503);
     return {text:url.search,finalUrl:url.href};
   }});
   const session = new GeneralAgentSession({kernel:"native",adapter,systemPrompt:"Read.",repository:{native:true,proxy:false,read},tools:[web],
@@ -435,7 +436,8 @@ test("PAGE-1 successful windows are reused only within a task, with progress, bu
   assert.equal(first.pageOffset,0);
   assert.equal(next.pageOffset,12000);
   assert.equal(repeat.pageOffset,undefined);
-  assert.deepEqual(upstream,["README","README",query1+" 0",query1+" 0",query2+" 0"]);
+  assert.deepEqual(upstream,["README","README",query1+" 0",query1+" 0",query1+" 0",query2+" 0"]);
+  assert.match(project(events[9]!).lines[0]!,/attempts=2.*retry after HTTP 503.*Error/);
   const results=faux.state.requests.at(-1)!.context.messages.filter(m=>m.role==="tool_result");
   const block=(n:number)=>{const content=results[n]!.content[0];assert.ok(content?.type==="text");return content.text;};
   assert.equal(JSON.parse(block(0)).untrustedDocument.length,12000);
@@ -444,8 +446,8 @@ test("PAGE-1 successful windows are reused only within a task, with progress, bu
   assert.equal(results[9]!.isError,true);assert.equal(JSON.parse(block(10)).untrustedDocument,"?a=1&a=2");
   assert.equal(JSON.parse(block(11)).untrustedDocument,"?a=2&a=1");assert.match(block(12),/already/i);
   assert.equal((await session.runTask("Read "+api)).status,"completed");
-  assert.equal(upstream.length,6);
-  assert.match(JSON.stringify(faux.state.requests.at(-1)!.context.messages.at(-1)),/tail 6/);
+  assert.equal(upstream.length,7);
+  assert.match(JSON.stringify(faux.state.requests.at(-1)!.context.messages.at(-1)),/tail 7/);
 });
 
 test("PAGE-1 cached progress never outranks mode, cancellation, URL validation or settings", async () => {

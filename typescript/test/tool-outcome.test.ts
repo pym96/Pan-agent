@@ -380,3 +380,44 @@ test("VIEW1 genuine denial, read, process and mutation receipts survive replay b
   }
   assert.deepEqual(await f.store.readArchive(run.runId),raw);
 });
+
+for (const provider of ["kimi","deepseek"] as const) {
+  test(`OBS1 ${provider} projects one recovered call and bounded failures without raw diagnostics`, async t=>{
+    const source="https://docs.example.org/a";
+    const f=await fixture(t,provider,[[fetch(source),fetch(source+"?no"),fetch(source+"?limit")],[]]);
+    const attempts:string[]=[];
+    const web=createWebFetch({mode:()=>mode, githubProxy:false, repository:async()=>assert.fail(),
+      document:async target=>{
+        attempts.push(target.href);
+        if (target.search==="?no") throw new UpstreamHttpError(403);
+        if (target.search==="?limit") throw new UpstreamHttpError(429,true,"30");
+        if (attempts.length===1) throw Object.assign(Error(canary),{code:"ECONNRESET"});
+        return {text:"verified source page",finalUrl:target.href};
+      }});
+    const result=await f.start([web]).runTask("Check public references");
+    assert.equal(result.status,"completed");
+    assert.equal(result.toolCalls,3);
+    assert.equal(result.modelCalls,2);
+    assert.deepEqual(attempts,[source,source,source+"?no",source+"?limit"]);
+    const [page,denied,limited]=f.wire();
+    assert.deepEqual(JSON.parse(page!),{requestedUrl:source,source,truncated:false,
+      retry:"connection reset",attempts:2,untrustedDocument:"verified source page"});
+    assert.match(denied!,/http_forbidden.*403/);
+    assert.match(limited!,/rate_limited.*wait at least 30s/);
+    const archive=await f.store.readArchive(result.runId);
+    assert.doesNotMatch(JSON.stringify(archive),/SECRET-canary/);
+    const view=ToolActivity.replay(archive,result.runId);
+    assert.match(view.lines[0]!,/attempts=2.*connection reset.*Returned/);
+    assert.match(view.lines[1]!,/http_forbidden.*attempts=1.*Error/);
+    assert.doesNotMatch(view.settledSummary,/attempts|connection reset/);
+    const changed=(webRead:unknown)=>ToolActivity.replay(archive.map(row=>row.type==="tool.settled"
+      && row.toolCallId===f.events[0]!.toolCallId?{...row,details:{...row.details as JsonObject,webRead}}:row),result.runId);
+    for (const receipt of [null, {attempts:1,retry:"timeout"}, {attempts:2,retry:canary}, {attempts:2,retry:"timeout",headers:canary}]) {
+      const replay=changed(receipt);
+      assert.match(replay.lines[0]!,/Diagnostic unavailable/);
+      assert.doesNotMatch(replay.copyLines.join("\n"),/SECRET-canary/);
+    }
+    assert.doesNotMatch(changed(undefined).lines[0]!,/attempts=/);
+    assert.equal(attempts.length,4);
+  });
+}

@@ -31,12 +31,30 @@ export async function checkGateway(executable: string, prefix: string[], cwd: st
 
 export class Denied extends Error {}
 export class DocumentDenied extends Denied {}
+export class SyntheticDnsDenied extends Denied {
+  constructor() { super("Synthetic DNS destination denied. Check DNS or supply the document."); }
+}
+
+// Never retain the raw header. Invalid or excessively long delays prohibit
+// automatic replay. Accept delta seconds and canonical HTTP dates only.
+function retryDelay(header: string): number {
+  const value = header.trim();
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toUTCString() === value
+    ? Math.max(0, date.getTime() - Date.now()) : Infinity;
+}
+export type ObserveRead = (phase: "check" | "send" | "response" | "redirect") => void;
 export class UpstreamHttpError extends Error {
   readonly status: number;
   readonly rateLimited: boolean;
-  constructor(status: number, rateLimited = status === 429) {
+  readonly retryAfterMs?: number;
+  constructor(status: number, rateLimited = status === 429, retryAfter?: string) {
+    const delay = retryAfter === undefined ? undefined : retryDelay(retryAfter);
+    if (status === 403 && Number.isFinite(delay)) rateLimited = true;
     super("upstream HTTP " + status + (rateLimited ? " (rate limited)" : ""));
     this.status = status; this.rateLimited = rateLimited;
+    this.retryAfterMs = delay;
   }
 }
 export type ResolveAddresses = (name: string) => Promise<readonly string[]>;
@@ -161,6 +179,7 @@ interface ResponseOptions {
   prefixOnly?: boolean;
   documentOnly?: boolean;
   documentOffset?: number;
+  observe?: ObserveRead;
 }
 async function getOne(url: URL, tcp: Socket, signal: AbortSignal, options: ResponseOptions = {}) {
   const name = addressLiteral(url.hostname);
@@ -179,18 +198,26 @@ async function getOne(url: URL, tcp: Socket, signal: AbortSignal, options: Respo
       // A validated document has no credentials or fragment. Its serialized target
       // retains a bare "?", which URL.search reports as an empty string.
       const path = options.documentOffset !== undefined ? url.href.slice(url.origin.length) : url.pathname + url.search;
+      signal.throwIfAborted();
+      options.observe?.("send");
       const req = http.get({hostname: name, port: Number(url.port || (url.protocol === "https:" ? 443 : 80)), path, signal, agent,
         maxHeaderSize: 16384, headers: {Host: url.host, Connection: "close", "Accept-Encoding": "identity",
           ...(options.documentOffset !== undefined ? {"User-Agent": "pan-agent-web-fetch"} : {}),
           ...(options.accept ? {Accept: options.accept, "User-Agent": "pan-agent-repository-overview"} : {})}});
       const [response] = await once(req, "response", {signal}) as [http.IncomingMessage];
+      options.observe?.("response");
       const status = response.statusCode ?? 0;
       if ([301, 302, 303, 307, 308].includes(status) && response.headers.location) {
         const next = new URL(response.headers.location, url);
         if (url.protocol === "https:" && next.protocol !== "https:") throw new Denied("insecure redirect");
         return {redirect: next};
       }
-      if (status < 200 || status >= 300) throw new UpstreamHttpError(status, status === 429 || (status === 403 && response.headers["x-ratelimit-remaining"] === "0"));
+      if (status < 200 || status >= 300) {
+        const delays = response.headersDistinct?.["retry-after"];
+        const retryAfter = delays && delays.length > 1 ? "" : response.headers["retry-after"];
+        throw new UpstreamHttpError(status, status === 429 || (status === 403 &&
+          response.headers["x-ratelimit-remaining"] === "0"), retryAfter);
+      }
       if (options.documentOnly) {
         const type = (response.headers["content-type"] ?? "").split(";")[0]!.toLowerCase().trim();
         if (!(/^text\//.test(type) || /^(?:application\/(?:json|xml|xhtml\+xml)|application\/[a-z0-9.+-]+\+(?:json|xml))$/.test(type))
@@ -293,34 +320,51 @@ async function publicDns(name: string, proxy: LoopbackProxy, signal: AbortSignal
   } finally { controller.abort(); }
 }
 
-interface DocumentProxy { system?: SystemProxy; githubPort?: number; offset?: number; }
+interface DocumentProxy { observe?: ObserveRead; system?: SystemProxy; githubPort?: number; offset?: number; }
 const numericAuthority = (ip: string) => (isIP(ip) === 6 ? "[" + ip + "]" : ip) + ":443";
 function fixedRawLicense(url: URL): boolean {
   const path = url.pathname.match(/^\/([^/]+\/[^/]+)\/HEAD\/LICENSE$/);
   return !url.href.includes("?") && url.origin === "https://raw.githubusercontent.com" && !!path && validRepository(path[1]!);
 }
 
+function syntheticOnly(name: string, addresses: readonly string[]): boolean {
+  return !isIP(name) && publicLookingName(name) && addresses.length > 0 &&
+    addresses.every(ip => isIP(ip) === 4 && synthetic.check(ip, "ipv4"));
+}
+
 async function documentSocket(url: URL, signal: AbortSignal, resolve: ResolveAddresses, options: DocumentProxy, fixedOrigin?: string) {
+  signal.throwIfAborted();
+  options.observe?.("check");
   const {system, githubPort} = options;
   const name = addressLiteral(url.hostname);
   const rawLicense = fixedOrigin === "raw.githubusercontent.com";
   const explicit = rawLicense && githubPort !== undefined;
   const proxy = explicit ? {host: "127.0.0.1" as const, port: githubPort} :
     url.protocol === "https:" && !system?.bypass(name) ? system?.endpoint : undefined;
-  if (!proxy) return {tcp: await directSocket(url, undefined, resolve, signal, () => {}), transport: "native-public-get"};
+  if (!proxy) {
+    const direct: ResolveAddresses = async host => {
+      const answers = await resolve(host);
+      options.observe?.("check");
+      if (syntheticOnly(host, answers)) throw new SyntheticDnsDenied();
+      return answers;
+    };
+    return {tcp: await directSocket(url, undefined, direct, signal, () => {}), transport: "native-public-get"};
+  }
   const transport = explicit ? "github-loopback-proxy" : "system-loopback-proxy";
   if (explicit) return {tcp: await proxyTunnel(proxy, "raw.githubusercontent.com:443", signal), transport};
   // Reuse the direct destination policy on every hop. Only exclusively synthetic
   // *hostname* answers can select the separate, fixed authenticated DNS service.
   if (!isIP(name) && !publicLookingName(name)) throw new Denied("destination denied by DNS policy");
   let addresses = isIP(name) ? [name] : await resolve(name);
+  options.observe?.("check");
   signal.throwIfAborted();
-  if (!isIP(name) && addresses.length && addresses.every(ip => isIP(ip) === 4 && synthetic.check(ip, "ipv4"))) {
+  if (syntheticOnly(name, addresses)) {
     if (addresses.some(ip => system?.bypass(ip))) throw new Denied("synthetic DNS destination denied by system proxy bypass");
     if (fixedOrigin) return {tcp: await proxyTunnel(proxy, fixedOrigin + ":443", signal), transport};
     if (!publicAddress(publicDnsIp) || system?.bypass("dns.google") || system?.bypass(publicDnsIp))
       throw new Denied("public DNS verification blocked by local address or proxy bypass policy");
     addresses = await publicDns(name, proxy, signal);
+    options.observe?.("check");
   }
   const target = await destination(url, undefined, async () => addresses);
   signal.throwIfAborted();
@@ -339,9 +383,10 @@ export async function fetchPublicDocument(url: URL, signal: AbortSignal, resolve
     target = documentUrl(target.href);
     signal.throwIfAborted();
     const {tcp, transport} = await documentSocket(target, signal, resolve, options, hop === 0 && fixedRawLicense(target) ? target.hostname : undefined);
-    const reply = await getOne(target, tcp, signal, {documentOnly: true, documentOffset:offset});
+    const reply = await getOne(target, tcp, signal, {documentOnly: true, documentOffset:offset, observe:options.observe});
     if (reply.window) return {...reply.window, finalUrl: target.href, transport};
     if (fixedRawLicense(target)) throw new Denied("GitHub license redirect refused");
+    options.observe?.("redirect");
     target = reply.redirect!;
   }
   throw new Denied("redirect limit exceeded");
@@ -356,15 +401,16 @@ export function validRepository(slug: string): boolean {
 /** The public repository capability accepts a validated slug and fixed GitHub endpoints. */
 export async function fetchRepositoryPart(slug: string, part: RepositoryPart, signal: AbortSignal,
     proxyPort?: number | SystemProxy, resolve: ResolveAddresses = systemResolve,
-    observeTransport?: (transport: string) => void): Promise<Buffer> {
+    observeTransport?: (transport: string) => void, observe?: ObserveRead): Promise<Buffer> {
   if (!validRepository(slug) || !["metadata", "readme", "license"].includes(part)) throw new Denied("invalid repository");
   const url = new URL("https://api.github.com/repos/" + slug + (part === "metadata" ? "" : "/" + part));
+  observe?.("check");
   const connection = typeof proxyPort === "number"
     ? {tcp: await proxyTunnel({host: "127.0.0.1", port: proxyPort}, "api.github.com:443", signal), transport: "github-loopback-proxy"}
-    : await documentSocket(url, signal, resolve, {system: proxyPort}, "api.github.com");
+    : await documentSocket(url, signal, resolve, {system: proxyPort, observe}, "api.github.com");
   observeTransport?.(connection.transport);
   const reply = await getOne(url, connection.tcp, signal, {
-    accept: part === "metadata" ? "application/vnd.github+json" : "application/vnd.github.raw+json",
+    observe, accept: part === "metadata" ? "application/vnd.github+json" : "application/vnd.github.raw+json",
     maxBytes: part === "readme" ? 32768 : 98304, prefixOnly: part === "readme",
   });
   if (reply.redirect) throw new Denied("GitHub redirect refused");

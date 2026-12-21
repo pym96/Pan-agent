@@ -2,7 +2,7 @@ import { basename, resolve } from 'node:path';
 import { decodeTaskInput } from '../input/task-envelope.ts';
 import type { JsonObject, ToolOutcome, ToolResult } from '../protocol/canonical-protocol.ts';
 import { documentUrl } from '../sandbox/native/network.ts';
-import { toolSuccess, validatePageHistory, validateToolOutcome } from '../protocol/tool-outcome.ts';
+import { readSummary, toolSuccess, validatePageHistory, validateToolOutcome } from '../protocol/tool-outcome.ts';
 import { repositoryQuestion } from '../runtime/repository-overview.ts';
 import { terminalText } from './daily-editor.ts';
 
@@ -10,7 +10,7 @@ type Failure = Extract<ToolOutcome,{kind:'failure'}>;
 type Call = {
  id: string; name: string; label: string; args?: JsonObject; resultText?: string;
  status: 'Running'|'Returned'|'Error'|'Unverified';
- outcome?: ToolOutcome; malformed?: boolean; webTextFrom?: string; localTextFrom?: string;
+ outcome?: ToolOutcome; readSummary?: ReturnType<typeof readSummary>; malformed?: boolean; webTextFrom?: string; localTextFrom?: string;
 };
 
 function object(value: unknown): value is JsonObject {
@@ -29,7 +29,7 @@ function validCause(name: string, {code,category,effect}: Failure): boolean {
   if(code==='mcp_unavailable')return effect==='none';
   return code==='mcp_rpc_error'||effect==='unknown';
  }
- if(category==='upstream'||category==='transport'||code==='destination_denied'||code==='document_denied')return name==='web_fetch';
+ if(category==='upstream'||category==='transport'||code==='synthetic_dns'||code==='destination_denied'||code==='document_denied')return name==='web_fetch';
  if(code==='invalid_output' && (mutating||name==='bash'))return effect==='unknown';
  if(code==='edit_conflict')return name==='edit' && effect==='none';
  if(code==='repeated_missing')return name==='read';
@@ -154,6 +154,7 @@ function inspect(call: Call, event: Record<string,unknown>, pages: Map<string,st
    validateToolOutcome(result,call.args);
    if(event.pageOffset!==undefined && (outcome?.kind!=='success'||outcome.data.kind!=='web_fetch'))throw Error();
    if(!consistent(call,event.runId,result))throw Error();
+   call.readSummary=readSummary(result);
    if(outcome?.kind==='success' && outcome.data.kind==='read' && text?.trim() && typeof call.args?.path==='string'){
     call.localTextFrom=call.args.path.replace(/^\.\//,'');
    }
@@ -263,7 +264,7 @@ export class ToolActivity {
  // Render once at settlement. Never scan past calls on a streaming redraw.
  get settledSummary(): string {
   if(this.invalid||(!this.failed&&!this.unverified))return this.summary;
-  let primary:Failure|undefined;
+  let primary:Failure|undefined,waitSeconds:number|undefined;
   let name='',laterResult=false,uncertain=false;
   for(const call of this.calls){
    if(call.malformed)uncertain=true;
@@ -271,9 +272,11 @@ export class ToolActivity {
    if(o?.kind==='success' && call.name===name)laterResult=true;
    if(o?.kind!=='failure')continue;
    if(o.effect!=='none'){primary=o;laterResult=false;break;}
-   if(!primary){primary=o;name=call.name;}
+   if(!primary){primary=o;name=call.name;waitSeconds=call.readSummary?.waitSeconds;}
   }
-  const reason=primary?(laterResult?'Earlier attempt: ':'')+guidance(primary):'Diagnostic unavailable.';
+  const reason=waitSeconds&&!laterResult&&primary?.effect==='none'
+    ? `${primary.code==='rate_limited'?'Upstream rate limit reached.':primary.explanation} Wait at least ${waitSeconds}s.`
+    : primary?(laterResult?'Earlier attempt: ':'')+guidance(primary):'Diagnostic unavailable.';
   const caution=uncertain && (!primary || primary.effect==='none')?' Verify effects before retrying.':!primary?' Check prior effects.':'';
   return this.outcomes+' · '+reason+caution+' · :details';
  }
@@ -306,19 +309,22 @@ export class ToolActivity {
   const direct=[...urls].filter(url=>scope.suppliedUrls.has(url)).length;
   const multiple=scope.suppliedUrls.size>1;
   const missingLocal=local<total;
+  const overviewOnly=urls.size>0 && [...urls].every(url=>/^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/?$/.test(url));
   const missingWeb=scope.suppliedUrls.size>0 && (!urls.size || multiple&&direct<scope.suppliedUrls.size);
   if(skills && !scope.suppliedUrls.size)return "Skill snapshots "+local+"/"+total+
     (missingLocal?" · Supply missing skill text.":" · Inspect sources in :details.");
 
-  if(!skills&&!missingLocal&&!missingWeb&&!this.failed&&!this.unverified&&status==='completed')return;
+  if(!overviewOnly&&!skills&&!missingLocal&&!missingWeb&&!this.failed&&!this.unverified&&status==='completed')return;
   const missing=(attempts:number,errors:number)=>!attempts?'not attempted':attempts===errors?'failed':'no verified text';
   const left=skills?`Skill snapshots ${local}/${total}`:snapshots?`${local}/${total} snapshots with text`:local?`Local text ${local}/${total}`:'Local read '+missing(localAttempts,localErrors);
   const right=!urls.size?'Web fetch '+missing(webAttempts,webErrors)
    :multiple?`Web text from ${direct}/${scope.suppliedUrls.size} supplied URLs`+(urls.size>direct?' and related endpoints':'')
    :'Web text received';
-  const label=!local&&!urls.size?'Evidence unavailable':missingLocal||missingWeb?'Partial evidence':'Source retrieval';
+  const label=!local&&!urls.size?'Evidence unavailable':missingLocal||missingWeb||overviewOnly?'Partial evidence':'Source retrieval';
   const next=missingLocal&&missingWeb?'Supply local and public text.':missingLocal?'Supply missing local files or text.'
    :missingWeb?'Supply public text or a working URL.':'Check source coverage in :details.';
+  if(overviewOnly)return [label,left,right+" (repository overview only)",
+    ...(missingLocal||missingWeb?[next]:[]),"Supply the exact document URL or text."].join(" · ");
   return [label,left,right,next].join(' · ');
  }
  lookup(id: unknown): Call | undefined {
@@ -329,11 +335,12 @@ export class ToolActivity {
   return this.calls.map((call,i)=>{
    const o=call.outcome;
    if(call.malformed)return `${i+1}. Diagnostic unavailable · effect=unknown · Verify effects before retrying. · ${call.status}`;
+   const read=call.readSummary?' · '+call.readSummary.text:'';
    if(o?.kind==='failure'){
     const name=nativeNames.includes(call.name)?call.name:'tool';
-    return `${i+1}. ${name} · ${o.code} · recovery=${o.recovery} · effect=${o.effect} · Error`;
+    return `${i+1}. ${name} · ${o.code} · recovery=${o.recovery} · effect=${o.effect}${read} · Error`;
    }
-   return `${i+1}. ${terminalText(call.name)} · ${call.label} · ${call.status}`;
+   return `${i+1}. ${terminalText(call.name)} · ${call.label}${read} · ${call.status}`;
   });
  }
  get copyLines(): string[] {

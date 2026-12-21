@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { pageReferenceText, toolFailure, type ToolErrorCode } from "../protocol/tool-outcome.ts";
 import type { AgentTool, AgentToolExecutionResult } from "../protocol/agent-tool.ts";
-import { Denied, documentUrl, ProxyTransportError, UpstreamHttpError, validRepository } from "../sandbox/native/network.ts";
+import { Denied, documentUrl, ProxyTransportError, UpstreamHttpError, validRepository, type ObserveRead } from "../sandbox/native/network.ts";
 import { publicReadError, repositoryOverview, type RepositoryRead } from "../runtime/repository-overview.ts";
 import { documentWindowSize, type DocumentWindow } from "../sandbox/native/document-text.ts";
+import { WebRead } from "./web-recovery.ts";
 
 interface DocumentReader {
   readonly mode: () => unknown;
-  readonly document: (url: URL, signal: AbortSignal, offset: number) => Promise<DocumentWindow & {finalUrl: string; transport?: string}>;
+  readonly document: (url: URL, signal: AbortSignal, offset: number, observe?: ObserveRead) => Promise<DocumentWindow & {finalUrl: string; transport?: string}>;
   readonly repository: RepositoryRead;
   readonly githubProxy: boolean;
   readonly repositoryTransport?: () => string;
@@ -31,6 +32,9 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
   // progress only. The full result already exists in the model's current context.
   type Progress = {nextOffset?: number; prefix: boolean};
   const pages = new WeakMap<AbortSignal, Map<string, Progress>>();
+  // Honor an outstanding upstream delay even when the model repeats the
+  // request with a different page offset. Preserve separate query identities.
+  const waits = new WeakMap<AbortSignal, Map<string, {until:number; code:ToolErrorCode}>>();
   // A wrapped executor may reject, replace or corrupt a page after our read.
   // Keep one tentative result per serial task, separate from accepted pages.
   const pending = new WeakMap<AbortSignal, {id:string; key:string; text:string; accept:()=>void}>();
@@ -65,15 +69,18 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
       return true;
     },
     async execute({arguments: args, signal: cancelled, toolCallId, deferOutput}) {
-      const errorResult = (text: string, code: ToolErrorCode) =>
-        ({content: [{type: "text" as const, text}], isError: true, failure: toolFailure(code)});
-      let failureCode: ToolErrorCode | undefined;
       const mode = reader.mode();
+      const request = new WebRead(cancelled, () => reader.mode() === mode);
+      const webRead = request.evidence;
+      const errorResult = (text: string, code: ToolErrorCode) =>
+        ({content: [{type: "text" as const, text}], isError: true, failure: toolFailure(code), details:{webRead:{...webRead}}});
+      let failureCode: ToolErrorCode | undefined;
       if (!nativePublic(mode)) return errorResult(unavailable, "permission_denied");
-      const signal = AbortSignal.any([cancelled, AbortSignal.timeout(15000)]);
+      const signal = request.signal;
       const url = documentUrl(args.url);
       const offset = typeof args.offset === "number" ? args.offset : 0;
       const key = pageKey(mode, url.href, offset, !!deferOutput);
+      const target = pageKey(mode, url.href, 0, false);
       const page = (text: string, details?: AgentToolExecutionResult["details"], progress?: Progress): AgentToolExecutionResult => {
         const accept = () => {
           if (!progress) return;
@@ -87,14 +94,25 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
       };
       const repositoryTransport = () => reader.repositoryTransport?.() ?? (reader.githubProxy ? "github-loopback-proxy" : "native-public-get");
       const document = async (source: URL, notice?: string) => {
-        const doc = await reader.document(source, signal, offset);
+        const doc = await request.get((attempt, observe) =>
+          reader.document(new URL(source), attempt, offset, observe), notice ? "once" : "retry");
         return {text:doc.text, nextOffset:doc.nextOffset, source:doc.finalUrl,
           transport: doc.transport ?? "native-public-get", notice, prefix: false};
+      };
+      const rememberWait = (code: ToolErrorCode) => {
+        if (!webRead.waitSeconds || signal.aborted) return;
+        const current = waits.get(cancelled) ?? new Map();
+        current.set(target, {until:performance.now() + webRead.waitSeconds * 1000, code});
+        waits.set(cancelled, current);
       };
       const license = async (slug: string, status: number, rateLimited = false) => {
         const raw = new URL("https://raw.githubusercontent.com/" + slug + "/HEAD/LICENSE");
         const upstream = "GitHub API HTTP " + status + (rateLimited ? " (rate limited)" : "");
         const notice = upstream + "; retrieved the repository's default-branch LICENSE instead.";
+        request.check();
+        rememberWait(rateLimited ? "rate_limited" : "http_forbidden");
+        delete webRead.waitSeconds;
+        webRead.fallback = status === 403 ? 403 : 429;
         try { return await document(raw, notice); }
         catch (error) {
           failureCode = publicReadError(error);
@@ -107,19 +125,21 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
         if (url.href.includes("?")) return document(url);
         const root = url.origin === "https://github.com" && url.pathname.match(/^\/([^/]+\/[^/]+)\/?$/)?.[1]?.replace(/\.git$/i, "");
         if (root && validRepository(root)) {
-          const answer = await repositoryOverview({slug: root}, mode, reader.repository, signal, reader.githubProxy);
+          const answer = await repositoryOverview({slug: root}, mode, (slug, part) =>
+            request.get((attempt, observe) => reader.repository(slug, part, attempt, observe), "once"), signal, reader.githubProxy);
           if (answer.status !== "completed") {
             failureCode = answer.failureCode ?? "document_denied";
             throw new Denied(answer.finalText);
           }
-          return {...boundedRepositoryText(answer.finalText, offset), source: url.href, transport: repositoryTransport()};
+          return {...boundedRepositoryText(answer.finalText, offset), source: url.href, transport: repositoryTransport(),
+            notice:"Repository overview only. For a specific document, ask for its exact public URL or text."};
         }
         const api = url.origin === "https://api.github.com" && url.pathname.match(/^\/repos\/([^/]+\/[^/]+)(\/readme|\/license)?$/);
         if (api && validRepository(api[1]!)) {
           const slug = api[1]!;
           const part = api[2] === "/license" ? "license" : api[2] ? "readme" : "metadata";
           try {
-            const body = await reader.repository(slug, part, signal);
+            const body = await request.get((attempt, observe) => reader.repository(slug, part, attempt, observe), part === "license" ? "license" : "retry");
             return {...boundedRepositoryText(body.toString("utf8"), offset), source: url.href, transport: repositoryTransport(), prefix: part === "readme" && body.length === 32768};
           } catch (error) {
             if (part === "license" && error instanceof UpstreamHttpError && [403, 429].includes(error.status)) return license(slug, error.status, error.rateLimited);
@@ -128,17 +148,17 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
         }
         return document(url);
       };
-      let abort!: () => void;
       try {
         signal.throwIfAborted();
         const prior = pages.get(cancelled)?.get(key);
         if (prior) return page(pageReferenceText(url.href, offset, prior.nextOffset, prior.prefix));
-        // DNS may still be settling at cancellation. The transport rechecks before dialing.
-        const stopped = new Promise<never>((_, reject) => {
-          abort = () => reject(signal.reason);
-          signal.addEventListener("abort", abort, {once: true});
-        });
-        const result = await Promise.race([read(), stopped]);
+        const wait = waits.get(cancelled)?.get(target);
+        const now = performance.now();
+        if (wait && wait.until > now) {
+          webRead.waitSeconds = Math.ceil((wait.until - now) / 1000);
+          return errorResult("web_fetch: wait before repeating this request", wait.code);
+        }
+        const result = await request.run(read);
         // Only a validated page can advance the task's pagination state.
         try {
           documentUrl(result.source);
@@ -153,18 +173,21 @@ export function createWebFetch(reader: DocumentReader): AgentTool {
           requestedUrl: url.href, source: result.source, truncated, nextOffset: result.nextOffset,
           ...(prefix ? {scope:"GitHub README prefix only"} : {}),
           ...("notice" in result && result.notice ? {notice:result.notice} : {}),
+          ...(webRead.retry ? {retry:webRead.retry, attempts:webRead.attempts} : {}),
           untrustedDocument: text,
         });
-        signal.throwIfAborted();
-        return page(content, {source: result.source, transport: result.transport, truncated},
+        request.check();
+        return page(content, {source: result.source, transport: result.transport, truncated, webRead},
           {nextOffset:result.nextOffset, prefix:!!prefix});
       } catch (error) {
         const message = cancelled.aborted ? "cancelled" : signal.aborted ? "timed out" :
           error instanceof Denied || error instanceof ProxyTransportError || error instanceof UpstreamHttpError ? error.message :
           error instanceof TypeError && (error as NodeJS.ErrnoException).code === "ERR_ENCODING_INVALID_ENCODED_DATA" ? "unsupported document encoding" : "public document request failed";
-        return errorResult("web_fetch: " + message, cancelled.aborted ? "cancelled" : signal.aborted
-          ? "transport_timeout" : failureCode ?? publicReadError(error));
-      } finally { if (abort) signal.removeEventListener("abort", abort); }
+        const code = cancelled.aborted ? "cancelled" : signal.aborted
+          ? "transport_timeout" : failureCode ?? publicReadError(error);
+        rememberWait(code);
+        return errorResult("web_fetch: " + message, code);
+      }
     },
   };
 }

@@ -50,3 +50,5 @@ The default suite and current runtime CI preload [a private test HOME](offline-e
 [tool-outcome.test.ts](tool-outcome.test.ts) covers [Native tool results v1](../src/protocol/README.md#tool-results-v1) with actual local tools, synthetic files, injected document readers and outbound Kimi and DeepSeek requests. Run `node --import ./test/offline-environment.mjs --experimental-strip-types --test test/tool-outcome.test.ts` from `typescript/`.
 
 [skill-source.test.ts](skill-source.test.ts) exercises interactive discovery, duplicate names, stale and cancelled selections, malformed and linked sources, scoped model calls, partial coverage and read-only replay. Run `node --import ./test/offline-environment.mjs --experimental-strip-types --test test/skill-source.test.ts` from `typescript/`.
+
+[Public GET recovery](web-recovery.test.ts) checks synthetic DNS rejection, the native HTTP parser with a substituted loopback peer, fake-clock deadlines, cancellation, retry limits and LICENSE fallback. [Tool outcomes](tool-outcome.test.ts) checks provider messages and replay for the same policy.

@@ -21,11 +21,14 @@ const errors = {
   shell_timeout: ["execution", "check_command", "Command timed out."],
   shell_failed: ["execution", "check_command", "Shell execution failed."],
   cancelled: ["execution", "stop", "Operation cancelled."],
+  synthetic_dns: ["policy", "ask_operator", "Synthetic DNS blocked. Check DNS or supply the document. For HTTPS on macOS, check the static loopback proxy and retry."],
+  proxy_failed: ["transport", "check_connection", "Trusted proxy failed. Check the local HTTPS proxy and port."],
   destination_denied: ["policy", "ask_operator", "Public destination denied. Ask the operator to check DNS or supply the document."],
   document_denied: ["policy", "check_source", "Document rejected. Check the public URL and document format."],
   rate_limited: ["upstream", "wait", "Upstream rate limit reached. Wait before another request."],
   http_forbidden: ["upstream", "check_source", "HTTP 403. Check public access."],
   http_error: ["upstream", "check_source", "Upstream HTTP request failed. Check the source."],
+  transport_refused: ["transport", "check_connection", "Connection refused. Check the service and public URL."],
   transport_error: ["transport", "check_connection", "Public document request failed. Check connectivity."],
   transport_timeout: ["transport", "check_connection", "Public document request timed out."],
   mcp_unavailable: ["execution", "ask_operator", "Selected report unavailable."],
@@ -63,6 +66,44 @@ function requireOutput(valid: unknown): asserts valid {
 }
 function count(n: unknown): n is number {
   return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+}
+
+const retries = ["connection reset", "timeout", "HTTP 502", "HTTP 503", "HTTP 504", "HTTP 429"] as const;
+export type ReadEvidence = {
+  attempts: number;
+  sent?: number;
+  redirects?: number;
+  retry?: typeof retries[number];
+  fallback?: 403 | 429;
+  waitSeconds?: number;
+};
+
+// Only these typed fields may reach model diagnostics and replay. Missing
+// receipts are normal in older archives. Reject contradictory new records.
+export function readSummary(result: ToolResult) {
+  const receipt = (result.details as JsonObject | undefined)?.webRead;
+  if (receipt === undefined || result.toolName !== "web_fetch" || !result.outcome) return;
+  requireOutput(receipt && typeof receipt === "object" && !Array.isArray(receipt));
+  const {attempts, sent, retry, redirects, fallback, waitSeconds} = receipt as ReadEvidence;
+  requireOutput(Object.keys(receipt).every(k=>["attempts","sent","retry","redirects","fallback","waitSeconds"].includes(k))
+    && count(attempts) && attempts <= 3 && (attempts > 0 || result.isError)
+    && (attempts !== 3 || !!retry && !!fallback)
+    && (retry === undefined || attempts >= 2 && retries.includes(retry))
+    && (fallback === undefined || (fallback === 403 || fallback === 429) && attempts === (retry ? 3 : 2))
+    && (redirects === undefined || count(redirects) && redirects > 0 && redirects <= 6)
+    && (sent === undefined || count(sent) && (result.isError || sent > 0) && sent >= (redirects ?? 0) && sent <= attempts + (redirects ?? 0))
+    && (waitSeconds === undefined || result.isError && count(waitSeconds)));
+  if (result.outcome.kind === "success") {
+    const block = result.content[0];
+    requireOutput(result.outcome.data.kind === "web_fetch" && block?.type === "text");
+    const page = JSON.parse(block.text);
+    requireOutput(page.retry === retry && page.attempts === (retry ? attempts : undefined));
+  }
+  const text = ["attempts=" + attempts, sent !== undefined && "GETs=" + sent,
+    retry && "retry after " + retry, fallback && "LICENSE fallback after HTTP " + fallback,
+    redirects && "redirects=" + redirects, waitSeconds !== undefined && "wait at least " + waitSeconds + "s"]
+    .filter(Boolean).join(" · ");
+  return {text, waitSeconds};
 }
 
 export function bashResultText(stdout: string, stderr: string, status: string, code: number | null, signal: string | null): string {
@@ -190,5 +231,7 @@ export function modelToolError(result: ToolResult): string {
   const {code, category, effect, recovery, explanation} = failure;
   const hint = result.toolName === "mcp_report" && code === "tool_unavailable" ? "Tool mcp_report not found. "
     : result.toolName === "mcp_report" && code === "invalid_input" ? "mcp_report expects {}. " : "";
-  return `${hint}${code} [${category}] ${explanation} effect=${effect} recovery=${recovery}` + shellOutput(result, failure);
+  let read = "";
+  try { read = readSummary(result)?.text ?? ""; } catch { /* A malformed optional receipt cannot supply model guidance. */ }
+  return `${hint}${code} [${category}] ${explanation} effect=${effect} recovery=${recovery}` + shellOutput(result, failure) + (read ? " " + read : "");
 }

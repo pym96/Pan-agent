@@ -467,17 +467,27 @@ export async function runCli(args: readonly string[], dependencies: CliDependenc
         }
         const trustedLocal = sandbox??fallback??(dependencies.createTools ? dependencies.createTools(workspace) : createPanTrustedLocalTools(workspace));
 		const tools = [...trustedLocal.tools];
-        const systemProxy = nativeSandbox && !configuration.nativeOffline ? await discoverSystemProxy() : undefined;
-        if (systemProxy?.limitation) writeLine("Public HTTPS documents use direct public GET: " + systemProxy.limitation + ".");
-        const apiProxy = configuration.githubProxyPort ?? (systemProxy?.endpoint && !systemProxy.bypass("api.github.com") ? systemProxy : undefined);
-        let apiTransport = configuration.githubProxyPort ? "github-loopback-proxy" : apiProxy ? "system-loopback-proxy" : "native-public-get";
-        const repositoryRead: import("./runtime/repository-overview.ts").RepositoryRead = (slug, part, signal) =>
-          fetchRepositoryPart(slug, part, signal, apiProxy, dependencies.resolveNetworkName, route => { apiTransport = route; });
+        // The startup notice is informational. Never reuse this snapshot to route a later read.
+        const startup = nativeSandbox && !configuration.nativeOffline ? await discoverSystemProxy() : undefined;
+        if (startup?.limitation) writeLine("Public HTTPS documents use direct public GET: " + startup.limitation + ".");
+        const githubPort = configuration.githubProxyPort;
+        let apiTransport = githubPort ? "github-loopback-proxy" : "native-public-get";
+        const repositoryRead: import("./runtime/repository-overview.ts").RepositoryRead = async (slug, part, signal, observe) => {
+          const proxy = githubPort ?? await discoverSystemProxy(signal);
+          signal.throwIfAborted();
+          apiTransport = typeof proxy === "number" ? "github-loopback-proxy" :
+            proxy.endpoint && !proxy.bypass("api.github.com") ? "system-loopback-proxy" : "native-public-get";
+          return fetchRepositoryPart(slug, part, signal, proxy, dependencies.resolveNetworkName,
+            route => { if (!signal.aborted) apiTransport = route; }, observe);
+        };
         if (nativeSandbox && !configuration.nativeOffline) {
           tools.push(createWebFetch({
             mode: () => fallback?.identity.network === "bounded-http-get" ? fallback.identity.executionMode : undefined,
-            document: (url, signal, offset) => fetchPublicDocument(url, signal, dependencies.resolveNetworkName, {offset, system: systemProxy, githubPort: configuration.githubProxyPort}),
-            repository: repositoryRead, githubProxy: apiProxy !== undefined, repositoryTransport: () => apiTransport,
+            document: async (url, signal, offset, observe) => {
+              const system = await discoverSystemProxy(signal);
+              return fetchPublicDocument(url, signal, dependencies.resolveNetworkName, {offset, system, githubPort, observe});
+            },
+            repository: repositoryRead, githubProxy: githubPort !== undefined, repositoryTransport: () => apiTransport,
           }));
         }
         if (!sandbox && !nativeSandbox) tools.push(createRetrievalTool(workspace));
@@ -494,7 +504,7 @@ export async function runCli(args: readonly string[], dependencies: CliDependenc
         session = new GeneralAgentSession({
 			...shared,
             executionBoundary:sandbox??fallback,
-            repository: {native: !!nativeSandbox, proxy: apiProxy !== undefined,
+            repository: {native: !!nativeSandbox, proxy: githubPort !== undefined,
               read: repositoryRead, transport: () => apiTransport},
             trustedLocalWorkspace:!sandbox && !nativeSandbox ? workspace : undefined,
 			kernel: "native",

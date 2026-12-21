@@ -58,12 +58,13 @@ export function parseSystemProxy(raw: string): SystemProxy {
   }};
 }
 
-export async function discoverSystemProxy(): Promise<SystemProxy> {
+export async function discoverSystemProxy(signal?: AbortSignal): Promise<SystemProxy> {
+  signal?.throwIfAborted();
   if (process.platform !== "darwin") return direct;
   try {
     const {stdout} = await promisify(execFile)("/usr/sbin/scutil", ["--proxy"], {
-      env: {LC_ALL: "C"}, cwd: "/", timeout: 1500, maxBuffer: 65536, encoding: "utf8",
+      signal, env: {LC_ALL: "C"}, cwd: "/", timeout: 1500, maxBuffer: 65536, encoding: "utf8",
     });
     return parseSystemProxy(stdout);
-  } catch { return unsupported("macOS system proxy settings unavailable"); }
+  } catch { signal?.throwIfAborted(); return unsupported("macOS system proxy settings unavailable"); }
 }

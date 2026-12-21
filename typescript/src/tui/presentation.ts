@@ -185,7 +185,7 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 			const tools = toolActivity();
 			line(tools.outcomes);
 			for (const [i, diagnostic] of tools.lines.entries()) {
-				if (tools.calls[i]?.malformed || tools.calls[i]?.outcome?.kind === "failure") line(diagnostic);
+				if (tools.calls[i]?.malformed || tools.calls[i]?.readSummary || tools.calls[i]?.outcome?.kind === "failure") line(diagnostic);
 			}
 			const policyHash = result?.policyHash ?? records.find(record => record.type === "execution.boundary")?.policyHash;
 			if (typeof policyHash === "string" && /^[a-f0-9]{64}$/.test(policyHash)) field("Sandbox policy SHA-256", policyHash);
