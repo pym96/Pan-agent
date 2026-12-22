@@ -26,10 +26,13 @@ type FrameRow={text:string;kind?:string;painted?:boolean};
 type Overlay={title:string;lines:string[];offset:number;focus:Focus;assistantText?:string;copyLines?:()=>readonly string[];
  answerLayout?:{source:string;columns:number;rows:string[]}};
 type Picker={editor:DailyEditor;names:readonly string[];index:number;loading:boolean;capturing:boolean;abort:AbortController};
-// A terminal without emoji joining can render each component separately.
-function physicalWidth(g:string):number {
- if(g.length===1)return width(g);
- return Math.max(width(g),Array.from(g).reduce((n,p)=>n+width(p),0));
+// A terminal can split a joined emoji or assign cells to a mark that the
+// editor considers zero-width. Reserve up to two cells per non-ASCII point
+// for removable rows. This is a capacity bound, never a cursor coordinate.
+function physicalWidth(text:string):number {
+ let cells=0;
+ for(const point of text)cells+=point.charCodeAt(0)<128?1:2;
+ return cells;
 }
 
 function fitLine(text:string,columns:number):string {
@@ -39,7 +42,40 @@ function fitLine(text:string,columns:number):string {
   if(used>columns)break;
   line+=g;
  }
- return line.replace(/ · *$/,'');
+ return line;
+}
+
+// Clip around the caret, keeping the next editable cluster in view. Reuse
+// the previous visual row for word context only when the current row fits.
+function draftWindow(view:ReturnType<DailyEditor['visual']>,budget:number):{left:string;right:string} {
+ // At an exact right edge the editor exposes a trailing empty row.
+ // In the one-line composer keep the end of that draft on screen.
+ const trailing=view.row>0&&view.row===view.lines.length-1&&view.lines[view.row]==='';
+ const row=trailing?view.row-1:view.row;
+ const current=graphemes(view.lines[row]??'');
+ let caret=trailing?current.length:0,col=0;
+ while(caret<current.length&&col<view.col)col+=width(current[caret++]!);
+ // An oversized cluster remains intact in the source and in Ctrl-Y.
+ for(let i=0;i<current.length;i++)if(physicalWidth(current[i]!)>budget)current[i]='…';
+ let start=caret,used=physicalWidth(current[caret]??'');
+ while(start>0){
+  const size=physicalWidth(current[start-1]!);
+  if(used+size>budget)break;
+  start--;used+=size;
+ }
+ let left=current.slice(start,caret).join('');
+ const previous=view.lines[row-1];
+ const right=fitLine(current.slice(caret).join(''),budget-physicalWidth(left));
+ if(previous&&current.length&&!start){
+  const prefix=graphemes(previous);
+  let available=budget-physicalWidth(left+right),begin=prefix.length;
+  for(let i=prefix.length-1;i>=0&&available>=0;i--){
+   if(prefix[i]===' ')begin=i+1;
+   available-=physicalWidth(prefix[i]!);
+  }
+  left=prefix.slice(begin).join('')+left;
+ }
+ return {left,right};
 }
 
 // Insert display breaks only when a space precedes a word that fits on a
@@ -481,8 +517,10 @@ export class DailyWorkspace {
   if(!this.supported()||this.phase==='cancelling')return [];
   if(!active)return [];
   if(active.status==='Tool activity'){
-   const summary=this.activityEntry&&this.activities.get(this.activityEntry)?.summary;
-   return ['',this.label(fitLine('Tools · '+(summary||'Activity'),39))];
+   const activity=this.activityEntry&&this.activities.get(this.activityEntry);
+   const action=activity?.liveAction??'Activity';
+   const label='Tools · '+action;
+   return ['',this.label(physicalWidth(label)<=39?label:'Tools · View activity')];
   }
   const heading=this.label('Pan · '+active.status);
   if(!this.liveTail)return ['',heading];
@@ -490,23 +528,8 @@ export class DailyWorkspace {
   return ['',heading,...previewRows(this.liveTail,limit),''];
  }
  private drawConversation(columns:number, view:ReturnType<DailyEditor['visual']>):void {
-  const current=view.lines[view.row]??'';
-  // Keep the word at the left edge intact when this one-line window
-  // starts mid-word. Cursor/navigation coordinates stay in editor space.
-  let context='',extra=0;
-  const previous=view.lines[view.row-1];
-  if(previous&&current){
-   const prefix=graphemes(previous);
-   const budget=columns-3-graphemes(current).reduce((n,g)=>n+physicalWidth(g),0);
-   let cells=0,start=prefix.length;
-   for(let i=prefix.length-1;i>=0&&cells<=budget;i--){
-    if(prefix[i]===' '){extra=cells;start=i+1;}
-    cells+=physicalWidth(prefix[i]!);
-   }
-   context=prefix.slice(start).join('');
-  }
-  const prompt='> '+context+current;
-  const state=`  · ${this.focus} · ${this.phase} · `;
+  const {left,right}=draftWindow(view,columns-3);
+  const state=columns<60&&this.focus==='composer'?`  · ${this.phase} · `:`  · ${this.focus} · ${this.phase} · `;
   let info=this.notice;
   if(!this.supported())info='Pan · Resize terminal (min 40 x 12)';
   else if(this.inputState.pending)info=this.inputState.mode==='paste'?'Pasting · literal data':'Input sequence pending · Ctrl-G Back';
@@ -517,14 +540,18 @@ export class DailyWorkspace {
   }else if(this.phase==='cancelling')info=this.notice;
   else if(this.active)info='Ctrl-C cancel';
   else if(this.historyIndex!==undefined)info='History draft — not submitted';
-  else if(current)info='Not submitted · Enter Send';
+  else if(this.editor.text)info='Not submitted · Enter Send';
+  else if(info==='Pasted draft · Not submitted')info='Ready';
   const prefix=this.primaryLine()+this.commitTranscript();
   const preview=this.liveRows();
   this.previewHeight=preview.length;
   const chips=this.selected.length?' '+this.chips().join(' '):'';
-  const line=fitLine(this.supported()?prompt+state+info+chips:info,columns-1);
-  const column=Math.min(columns-1,view.col+extra+2);
-  this.output.write(prefix+[...preview,line].join('\r\n')+'\r'+(column?`\x1b[${column}C`:'')+'\x1b[?25h');
+  const remaining=columns-3-physicalWidth(left+right);
+  const status=fitLine(state+info+chips,remaining).replace(/ · *$/,'');
+  // Save and restore within this write. The terminal knows where the
+  // rendered prefix ends even when it joins emoji differently than Intl.
+  const line=this.supported()?'> '+left+'\x1b7'+right+status+'\x1b8':fitLine(info,columns-1)+'\r';
+  this.output.write(prefix+[...preview,line].join('\r\n')+'\x1b[?25h');
  }
  draw():void {
   this.clearRefresh();

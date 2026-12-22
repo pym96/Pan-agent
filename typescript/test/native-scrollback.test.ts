@@ -332,3 +332,64 @@ test('the primary terminal separates live turns from input and commits only the 
  assert.equal(ui.history[0],task);
  assert.equal(ui.entries.find(e=>e.role==='Pan')?.text,task+'\nfinal answer');
 });
+
+test('removable rows survive wide glyphs, joined emoji and Ctrl-U without touching scrollback',async t=>{
+ const terminal=new headless.Terminal({cols:40,rows:12,scrollback:500,allowProposedApi:true});
+ const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode(v:boolean){this.isRaw=v;}});
+ const output=Object.assign(new PassThrough(),{isTTY:true,columns:40,rows:12});
+ output.on('data',chunk=>terminal.write(chunk));
+ const presentation=createCompactPresentation();
+ const ui=new DailyWorkspace({input,output,presentation,session:{},model:'demo',provider:'demo',workspace:'/tmp'} as unknown as TuiOptions);
+ const buffer=terminal.buffer.normal;
+ async function screen(){
+  await new Promise<void>(done=>setImmediate(done));
+  await new Promise<void>(done=>terminal.write('',done));
+  return Array.from({length:buffer.length},(_,i)=>buffer.getLine(i)!.translateToString(true)).join('\n');
+ }
+ async function resize(cols:number,rows:number){
+  await screen();terminal.resize(cols,rows);output.columns=cols;output.rows=rows;output.emit('resize');await screen();
+ }
+ const paste=(text:string)=>input.write('\x1b[200~'+text+'\x1b[201~');
+ terminal.write('shell line\r\n');
+ ui.start();t.after(()=>{ui.dispose();terminal.dispose();});
+ for(const glyph of ['￥','𠀀','\u{30000}','〈','界','Ａ','\u{1ab0}']){
+  paste('SECRET'+glyph.repeat(25));
+  await screen();
+  input.write('\x15');
+  assert.equal(ui.editor.text,'');
+  assert.doesNotMatch(await screen(),/SECRET/);
+  const runId='run'+glyph;
+  const show=(type:string,fields:object={})=>presentation.observe({type,turn:1,runId,...fields} as never);
+  show('run.started',{task:'plain task'});
+  show('model.turn_started');
+  const text='TEMP_MARK\n'+Array(3).fill(glyph.repeat(26)).join('\n');
+  presentation.progress!({runId,turn:1,text} as never);
+  assert.match(await screen(),/Responding · provisional/);
+  await resize(100,24);
+  await resize(40,12);
+  show('model.turn_settled',{text});
+  show('tool.started',{toolName:'read',toolCallId:'t',arguments:{}});
+  const active=await screen();
+  assert.match(active,/^Tools · running read$/m);
+  assert.doesNotMatch(active,/TEMP_MARK|provisional/);
+  assert.ok(!active.includes(glyph));
+  show('tool.settled',{toolName:'read',toolCallId:'t',text:'present',isError:false});
+  presentation.settle({runId,status:'completed',toolCalls:1,finalText:'final answer'} as never);
+ }
+ const draft='👩‍💻'.repeat(12)+'TAIL';
+ paste(draft);
+ for(const [cols,rows] of [[40,12],[108,24],[40,12]] as const){
+  await resize(cols,rows);
+  const row=buffer.getLine(buffer.baseY+buffer.cursorY)!;
+  assert.match(row.translateToString(true,0,buffer.cursorX),/TAIL$/);
+  assert.equal(ui.editor.text,draft);
+ }
+ input.write('\x1b[D');
+ await screen();
+ assert.match(buffer.getLine(buffer.baseY+buffer.cursorY)!.translateToString(true,buffer.cursorX),/^L/);
+ input.write('\x15');
+ const result=await screen();
+ assert.match(result,/shell line/);
+ assert.equal(result.match(/final answer/g)?.length,7);
+ assert.doesNotMatch(result,/TEMP_MARK|SECRET|TAIL|👩|provisional/);
+});

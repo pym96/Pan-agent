@@ -260,6 +260,11 @@ export class ToolActivity {
  get outcomes(): string {
   return this.invalid ? 'Activity unavailable · inconsistent records' : `${this.settled - this.failed - this.unverified} succeeded · ${this.failed} failed${this.unverified?` · ${this.unverified} unverified`:""}`;
  }
+ get liveAction(): string {
+  if(this.invalid)return 'Activity unavailable';
+  const running=this.calls[this.firstRunning];
+  return running?'running '+terminalText(running.name):this.outcomes;
+ }
  get summary(): string {
   if(this.invalid)return 'Activity unavailable · inconsistent records · View activity';
   if(this.latest?.malformed)return this.outcomes+' · Diagnostic unavailable · :details';

@@ -26,7 +26,7 @@ export function displayGraphemes(g:string):string[] {
 export function width(s:string):number {
  if (s.length===1 && s.charCodeAt(0)<128) return 1;
  if (!s || /^\p{Mark}+$/u.test(s)) return 0;
- return /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3|[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe6f\uff00-\uff60]/u.test(s)?2:1;
+ return /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3|[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]/u.test(s)?2:1;
 }
 export function clipCells(s:string,cells:number):{text:string;used:number} {
  let value='',used=0;
