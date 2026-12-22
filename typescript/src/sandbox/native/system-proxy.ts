@@ -15,12 +15,21 @@ const unsupported = (why: string): SystemProxy => ({...direct, limitation: why})
 function bypassRule(pattern: string): ((name: string) => boolean) | undefined {
   if (pattern === "<local>") return name => !name.includes(".");
   if (pattern.includes("/")) {
-    const [ip, prefix] = pattern.split("/");
-    const version = isIP(ip ?? "");
-    if (!version || !/^\d{1,3}$/.test(prefix ?? "") || Number(prefix) > (version === 4 ? 32 : 128) || pattern.split("/").length !== 2) return;
+    const [address, prefix, extra] = pattern.split("/");
+    if (!address || !prefix || extra !== undefined || !/^\d{1,3}$/.test(prefix)) return;
+    let ip = address;
+    // scutil can omit trailing zero octets, e.g. 169.254/16. Require
+    // exactly the stated network width, then validate all octets with isIP.
+    if (/^\d+(?:\.\d+){0,2}$/.test(address)) {
+      const octets = address.split(".").length;
+      if (prefix !== String(8 * octets)) return;
+      ip += ".0".repeat(4 - octets);
+    }
+    const version = isIP(ip);
+    if (!version || Number(prefix) > (version === 4 ? 32 : 128)) return;
     const block = new BlockList();
     const family = version === 4 ? "ipv4" : "ipv6";
-    block.addSubnet(ip!, Number(prefix), family);
+    block.addSubnet(ip, Number(prefix), family);
     return name => isIP(name) === version && block.check(name, family);
   }
   if (!/^[a-z0-9*.:_-]+$/i.test(pattern)) return;

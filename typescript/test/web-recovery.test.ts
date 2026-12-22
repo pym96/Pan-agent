@@ -4,7 +4,7 @@ import tls from "node:tls";
 import http from "node:http";
 import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
-import { discoverSystemProxy } from "../src/sandbox/native/system-proxy.ts";
+import { discoverSystemProxy, parseSystemProxy } from "../src/sandbox/native/system-proxy.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { once } from "node:events";
@@ -534,6 +534,49 @@ test("LIFE1 delayed route checks share the invocation deadline and cannot dial a
   assert.equal(calls.route.length,2);
   assert.deepEqual(calls.dial,[]);
   assert.deepEqual(calls.get,[]);
+});
+
+const proxySettings = (exceptions:string) => `<dictionary> {
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 7890
+  ExceptionsList : <array> {
+    0 : ${exceptions}
+  }
+}
+`;
+
+test("RANGE1 short IPv4 proxy exceptions match the entire named subnet only",()=>{
+  for (const pattern of ["169.254/16","*.local, 169.254/16, 10.0.0.0/8, ::1, fc00::/7, 127.0.0.1"]) {
+    const system=parseSystemProxy(proxySettings(pattern));
+    const full=parseSystemProxy(proxySettings(pattern.replace("169.254/16","169.254.0.0/16")));
+    assert.deepEqual(system.endpoint,{host:"127.0.0.1",port:7890});
+    assert.equal(system.limitation,undefined);
+    assert.equal(system.proxiesDisabled,undefined);
+    for (const name of ["169.254.0.0","169.254.1.2","169.254.255.255"]) assert.ok(system.bypass(name),name);
+    for (const name of ["169.253.255.255","169.255.0.0","github.com","api.github.com","raw.githubusercontent.com"])
+      assert.equal(system.bypass(name),false,name);
+    for (const name of ["machine.local","10.0.0.1","[::1]","fd00::1","127.0.0.1"])
+      assert.equal(system.bypass(name),full.bypass(name),name);
+  }
+  const system=parseSystemProxy(proxySettings("10/8,192.168.0/24"));
+  for (const name of ["10.255.255.255","192.168.0.255"]) assert.ok(system.bypass(name),name);
+  for (const name of ["11.0.0.0","192.168.1.0"]) assert.equal(system.bypass(name),false,name);
+});
+
+test("RANGE1 invalid shorthand invalidates the proxy and cannot authorize a VPN dial",async t=>{
+  const {state,calls,read}=vpnFixture(t);
+  for (const invalid of ["169.254/15","169.254/17","169.254/016","169.254/+16","169.254/16/","169.254/",
+    "169.254./16","169..254/24",".254/16","0169.254/16","169.01/16","-1.254/16","169.256/16",
+    "169.0xfe/16","::ffff:169.254/16","10/0","10/08","192.168.1/16","169.254/16,"]) {
+    state.settings=proxySettings("*.local,169.254/16,"+invalid);
+    const system=parseSystemProxy(state.settings);
+    assert.equal(system.endpoint,undefined,invalid);
+    assert.equal(system.proxiesDisabled,undefined,invalid);
+    assert.equal(system.limitation,"unsupported macOS proxy bypass pattern",invalid);
+    assert.equal((await read()).failure?.code,"synthetic_dns",invalid);
+  }
+  assert.deepEqual(calls,{route:[],dial:[],tls:[],get:[]});
 });
 
 test("DENY1 scutil warnings preserve proxy CONNECT and bypass but never authorize synthetic routing",async t=>{

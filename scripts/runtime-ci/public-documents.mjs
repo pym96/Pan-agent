@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import net from 'node:net';
+import tls from 'node:tls';
 import {syncBuiltinESMExports} from 'node:module';
 import {createServer} from 'node:http';
 import {realpath, stat} from 'node:fs/promises';
@@ -219,6 +220,73 @@ try {
   await assert.rejects(fetchPublicDocument(new URL('https://example.com/guide'),signal(),async()=>['198.18.0.2'],{system}),/local proxy/);
   assert.ok(connections.slice(2).length >= 1 && connections.slice(2).every(target => target === '8.8.8.8:443'));
 } finally { await new Promise(resolve => proxy.close(resolve)); }
+
+// A loopback CONNECT peer plays the three HTTPS services. Only DNS inputs
+// and the TLS handshake are simulated. Keep real HTTP parsing on each hop.
+const targets = [];
+const gets = [];
+const rawHost = 'raw.githubusercontent.com';
+const readme = '# Fixture repository\nVerified README content.\n';
+const peer = createServer((req, res) => {
+  const host = req.headers.host;
+  gets.push(host + req.url);
+  if (host === 'api.github.com') {
+    res.writeHead(403, {'X-RateLimit-Remaining':'0'}).end();
+  } else if (host === 'dns.google') {
+    const type = Number(new URL(req.url,'https://dns.google').searchParams.get('type'));
+    const question = {name:rawHost,type};
+    res.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify({
+      Status:0, TC:false, Question:[question], Answer:type === 1 ? [{...question,data:'1.1.1.1'}] : [],
+    }));
+  } else {
+    assert.equal(host,rawHost);
+    res.writeHead(200, {'Content-Type':'text/plain'}).end(readme);
+  }
+});
+peer.on('connect',(req,socket) => {
+  targets.push(req.url);
+  socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+  peer.emit('connection',socket);
+});
+peer.listen(0,'127.0.0.1');
+await once(peer,'listening');
+const secure = tls.connect;
+try {
+  tls.connect = ({socket, rejectUnauthorized}) => {
+    assert.equal(socket.remotePort,peer.address().port);
+    assert.equal(rejectUnauthorized,true);
+    process.nextTick(() => socket.emit('secureConnect'));
+    return Object.assign(socket,{authorized:true});
+  };
+  syncBuiltinESMExports();
+  const snapshot = settings(peer.address().port).replace('*.local','*.local,169.254/16');
+  const system = parseSystemProxy(snapshot);
+  const resolve = async () => ['198.18.0.5'];
+  const tool = createWebFetch({mode:()=>'native-macos-public',githubProxy:false,
+    repository:(slug,part,s,observe) => fetchRepositoryPart(slug,part,s,system,resolve,undefined,observe),
+    document:(url,s,offset,observe) => fetchPublicDocument(url,s,resolve,{system,offset,observe})});
+  for (const rule of ['api.github.com','198.18/16','169.254/15']) {
+    const blocked = parseSystemProxy(snapshot.replace('*.local',rule));
+    await assert.rejects(fetchRepositoryPart('other/repository','metadata',signal(),blocked,resolve),/denied/i);
+  }
+  await assert.rejects(fetchPublicDocument(new URL(source),signal(),async()=>['169.254.1.1'],{system}),/denied/i);
+  assert.deepEqual(targets,[]);
+  const result = await call(tool,'https://github.com/other/repository');
+  assert.ok(!result.isError,result.content[0].text);
+  const record = JSON.parse(result.content[0].text);
+  assert.equal(record.source,'https://'+rawHost+'/other/repository/HEAD/README.md');
+  assert.equal(record.untrustedDocument,readme);
+  assert.equal(result.details.transport,'system-loopback-proxy');
+  assert.equal(result.details.webRead.readme.status,403);
+  assert.deepEqual(targets,['api.github.com:443','8.8.8.8:443','8.8.8.8:443','1.1.1.1:443']);
+  assert.deepEqual(gets.slice(1,3).sort(),[1,28].map(type=>'dns.google/resolve?name='+rawHost+'&type='+type));
+  assert.deepEqual([gets[0],gets[3]],['api.github.com/repos/other/repository',rawHost+'/other/repository/HEAD/README.md']);
+  console.log(JSON.stringify({fixture:'installed short CIDR',targets,gets,source:record.source}));
+} finally {
+  tls.connect = secure;
+  syncBuiltinESMExports();
+  await new Promise(resolve => peer.close(resolve));
+}
 
 const name = 'public.example.com';
 const answer = (data, overrides = {}) => Buffer.from(JSON.stringify({
