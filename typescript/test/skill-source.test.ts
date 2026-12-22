@@ -20,6 +20,7 @@ import { scriptedAdapter, response, call } from "./pan-fixture.ts";
 
 const url = "https://github.com/example/docs";
 const prompt = "  本地的 @.agents/skills/write-a-skill/ and @write-great-skills\r  和"+url+" writing for agents skill的区别大吗";
+const normalizedPrompt=prompt.replace("\r","\n");
 const paste = (text:string) => "\x1b[200~"+text+"\x1b[201~";
 async function wait(check:()=>boolean) {
  for(let i=0;i<400;i++) {
@@ -61,7 +62,7 @@ test("DISC1 pasted comparison stops before model dispatch, cancellation keeps th
  assert.equal(sent.length,0);
  await wait(()=>screen.includes("user-agents/write-a-skill"));
  input.write("\x07\r");
- assert.equal(ui.editor.text,prompt);
+ assert.equal(ui.editor.text,normalizedPrompt);
  assert.equal(sent.length,0);
 });
 
@@ -160,12 +161,12 @@ async function interactive(t:TestContext,available:boolean){
 for(const available of [true,false])test("FLOW1 real daily input and Native kernel preserve scoped evidence when public read "+(available?"succeeds then model fails":"is denied despite overclaim"),async t=>{
  const {ui,key,see,screen,archiveStore,faux,reads,home}=await interactive(t,available);
  const publicUrl="https://docs.example.org/guide";
- const task=prompt.replace(url,publicUrl);
+ const task=normalizedPrompt.replace(url,publicUrl);
  faux.setResponses([response([
   call("web_fetch",{url:publicUrl},{id:"a"}),
   call("web_fetch",{url:publicUrl+"?secret=x"},{id:"b"}),
  ],{stopReason:"tool_calls"}),available?response("",{stopReason:"error",errorMessage:"provider_transport"}):response("I compared everything @skill:rogue")]);
- key(paste(task)+"\r\t\r");
+ key(paste(prompt.replace(url,publicUrl))+"\r\t\r");
  await see("user-agents/write-a-skill");
  assert.match(screen(),/user-codex\/write-a-skill/);
  key("\t");await see("user-agents/writing-great-skills");
@@ -248,14 +249,14 @@ test("SAFE1 cancellation while reading or checking a skill never queues submissi
  key(paste(prompt)+"\r");
  await see("user-agents/write-a-skill");
  key("\t\x07\r");
- assert.equal(ui.editor.text,prompt);
+ assert.equal(ui.editor.text,normalizedPrompt);
  key("\r");
  await see("user-agents/write-a-skill");key("\t");
  await see("user-agents/writing-great-skills");key("\x0e");
  await see("1/2 skills");
  key("\r\x07\r");
  key("\r");await see("user-agents/write-a-skill");
- assert.equal(ui.editor.text,prompt);
+ assert.equal(ui.editor.text,normalizedPrompt);
  assert.equal(faux.state.callCount,0);
  assert.equal(ui.runId,"none");
 });

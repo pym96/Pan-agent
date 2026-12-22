@@ -246,3 +246,89 @@ test('PART1 comparison evidence follows recorded retrieval, independently of mod
  assert.match(good.display,/2 succeeded · 0 failed/);
  assert.doesNotMatch(good.display,/evidence|:details/i);
 });
+
+test('the primary terminal separates live turns from input and commits only the final answer',async t=>{
+ const terminal=new headless.Terminal({cols:100,rows:24,scrollback:500,allowProposedApi:true});
+ const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode(v:boolean){this.isRaw=v;}});
+ const output=Object.assign(new PassThrough(),{isTTY:true,columns:100,rows:24});
+ const presentation=createCompactPresentation();
+ const ui=new DailyWorkspace({input,output,presentation,session:{},model:'demo',provider:'demo',workspace:'/tmp'} as unknown as TuiOptions);
+ const show=(type:string,fields:object)=>presentation.observe({runId:'r',type,...fields} as never);
+ const delta=(turn:number,text:string)=>presentation.progress!({turn,runId:'r',text} as never);
+ const flush=()=>new Promise<void>(done=>terminal.write('',done));
+ async function screen(){
+  await new Promise<void>(done=>setImmediate(done));await flush();
+  const buffer=terminal.buffer.normal;
+  return Array.from({length:buffer.length},(_,i)=>buffer.getLine(i)!.translateToString(true)).join('\n');
+ }
+ async function resize(cols:number,rows:number){
+  await flush();terminal.resize(cols,rows);output.columns=cols;output.rows=rows;output.emit('resize');await flush();
+ }
+ let bytes=0;
+ output.on('data',chunk=>{bytes+=chunk.length;terminal.write(chunk);});
+ terminal.write('earlier shell output\r\n');
+ ui.start();
+ t.after(()=>{ui.dispose();terminal.dispose();});
+ const task='https://www.anthropic.com/institute/scaling-agents#preparing-for-many-more-agent-teams articulate this article for me';
+ show('run.started',{task});
+ show('model.turn_started',{turn:1});
+ assert.match(await screen(),/Waiting for model/);
+ delta(1,'early');
+ assert.match(await screen(),/Pan · .*provisional\n│ early/);
+ delta(1,' draft\nsecond line');
+ assert.match(await screen(),/│ early draft\n│ second line/);
+ show('model.turn_settled',{turn:1,text:'replaced'});
+ show('tool.started',{toolCallId:'a',toolName:'read',arguments:{}});
+ assert.match(await screen(),/running read/);
+ show('tool.settled',{toolCallId:'a',toolName:'read',isError:false,text:'okay'});
+ show('model.turn_started',{turn:2});
+ assert.doesNotMatch(await screen(),/early|replaced|running read/);
+ await resize(40,12);
+ delta(2,'第一行\nsecond reply');
+ assert.match(await screen(),/│ 第一行\n│ second reply/);
+ await resize(120,35);
+ const draft='private-draft'+'👩‍💻 中 é'.repeat(25);
+ input.write('\x1b[200~'+draft+'\x1b[201~');
+ assert.equal(ui.editor.text,draft);
+ const before=bytes;
+ for(let i=0;i<1000;i++)delta(2,' transient é👩‍💻 中');
+ assert.match(await screen(),/transient/);
+ assert.ok(bytes-before<10000,'one bounded preview per burst');
+ await resize(40,12);await resize(108,24);
+ assert.equal(ui.editor.text,draft);
+ input.write('\x15:help\r');
+ await screen();assert.equal(terminal.buffer.active.type,'alternate');
+ delta(2,' during overlay');
+ await resize(40,12);
+ input.write('\x07');
+ await resize(108,24);
+ delta(2,'\x1b[2J\r');
+ assert.match(await screen(),/\\u001b\[2J\\u000d/);
+ delta(2,'queued');
+ presentation.settle({runId:'r',status:'completed',finalText:task+'\nfinal answer',toolCalls:1} as never);
+ const history=await screen();
+ assert.match(history,/earlier shell output/);
+ assert.match(history,/\nYou\n› https:/);
+ assert.equal(history.match(/article/g)?.length,2);
+ assert.match(history,/\n\nPan · Completed\n│ /);
+ assert.equal(history.split('final answer').length,2);
+ assert.doesNotMatch(history,/private-draft|provisional|early|replaced|transient|overlay|queued|View only/);
+ for(const columns of [108,40]){
+  await resize(columns,24);
+  const runId='wrap'+columns;
+  const prompt=task+'\n请帮忙 explain this article to my teammates, with examples.';
+  input.write('\x1b[200~'+task+'\x1b[201~');
+  assert.match((await screen()).split('>').at(-1)!,/article for me/);
+  input.write('\x15');
+  show('run.started',{runId,task:prompt});
+  presentation.settle({runId,status:'completed',finalText:prompt,toolCalls:0} as never);
+  const latest=(await screen()).split('\nYou\n').at(-1)!;
+  assert.equal(latest.match(/article/g)?.length,4,latest);
+  assert.match(latest,/› articulate this article for me/);
+  assert.match(latest,/│ articulate this article for me/);
+  assert.equal(ui.history.at(-1),prompt);
+  assert.equal(ui.entries.at(-1)?.text,prompt);
+ }
+ assert.equal(ui.history[0],task);
+ assert.equal(ui.entries.find(e=>e.role==='Pan')?.text,task+'\nfinal answer');
+});

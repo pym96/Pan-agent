@@ -215,3 +215,57 @@ test('large retained output stays complete in the private file and sends no clip
  assert.match(receipt.lines.join('\n'),/skipped/);
  assert.equal(await readFile(file,'utf8'),expected);
 });
+
+test('split UTF-8 paste normalizes only actual CRs while controls, commands and literal escapes remain data',()=>{
+ const {ui,input,sent,counts}=fixture(tmpdir());
+ ui.start();
+ try {
+  const source='中e\u0301👩‍💻\r\n:exit\r@file\n\\u000d\x03\x07\x1b[2J\r';
+  const expected='中e\u0301👩‍💻\n:exit\n@file\n\\u000d\x03\x07\x1b[2J\n';
+  for(const byte of Buffer.from('\x1b[200~'+source+'\x1b[201~'))input.write(Buffer.from([byte]));
+  assert.equal(ui.editor.text,expected);
+  assert.equal(ui.picker,undefined);
+  assert.deepEqual(counts(),{admits:0,cancels:0});
+  input.write('\x1b\r');
+  input.write('行');
+  assert.deepEqual(sent,[]);
+  input.write('\r');
+  assert.deepEqual(sent,[expected+'\n行']);
+ } finally {ui.dispose();}
+});
+
+test('failure and cancellation replace provisional deltas with the returned partial result only',async t=>{
+ const {ui,input,output,presentation,counts}=fixture(tmpdir());
+ let raw='';
+ output.on('data',chunk=>{raw+=String(chunk);});
+ ui.start();t.after(()=>ui.dispose());
+ const {readFile,rm}=await import('node:fs/promises');
+ const {dirname}=await import('node:path');
+ for(const status of ['cancelled','model_error','incomplete'] as const){
+  const runId=status;
+  ui.phase='running';
+  presentation.observe({type:'run.started',runId,task:'next task '+status});
+  presentation.observe({type:'model.turn_started',runId,turn:1});
+  const delta=(text:string)=>presentation.progress!({runId,turn:1,text} as never);
+  delta('private-transient');delta('late');
+  if(status==='cancelled')input.write('\x03');
+  else presentation.observe({type:'model.turn_settled',runId,turn:1,text:'',failure:{}} as never);
+  const finalText=status==='cancelled'?'':'returned '+status;
+  presentation.settle({runId,status,finalText,toolCalls:0} as never);
+  const settled=raw;
+  delta('after settlement');
+  await new Promise<void>(done=>setImmediate(done));
+  assert.equal(raw,settled);
+  assert.equal(ui.entries.at(-1)?.text,finalText);
+  assert.match(ui.entries.at(-1)!.status,/Partial response/);
+ }
+ assert.equal(counts().cancels,1);
+ ui.phase='idle';
+ input.write('\x19');
+ const file=(ui as unknown as {lastCopyFile:string}).lastCopyFile;
+ t.after(()=>rm(dirname(file),{recursive:true,force:true}));
+ const copied=await readFile(file,'utf8');
+ assert.doesNotMatch(copied,/private-transient|late|after settlement/);
+ assert.match(copied,/returned model_error/);
+ assert.match(copied,/returned incomplete/);
+});

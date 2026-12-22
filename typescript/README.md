@@ -197,7 +197,11 @@ In a project, workspace defaults to the current directory, and archives to `~/.p
 
 Drag over visible output and use your terminal’s Copy shortcut. Press **Ctrl-Y** for the complete conversation, including retained tool results and errors. Inside a view such as `:details` or `:replay RUN_ID`, Ctrl-Y copies that view. You can also type `:copy` from the composer. Pan requests clipboard access through the terminal (OSC 52) and shows the path to a private UTF-8 text file. Open that file on the machine running Pan if your terminal ignores the request or the output exceeds 72 KiB. Remove the file when finished.
 
-Scroll with your terminal’s scrollbar, wheel, or trackpad. Pan previews incoming text on the prompt line and appends the formatted reply when the task settles. Completed replies stay in its scrollback after Pan exits, up to your terminal’s history limit.
+Scroll with your terminal’s scrollbar, wheel, or trackpad. A submitted task appears under **You** with a `›` marker. **Pan** uses `│` for replies. During a run, watch the space above the editable `>` prompt for model waits, tool activity and a rolling preview of public text. The preview is provisional. A new turn can replace it. Only the formatted result enters scrollback and remains there after exit, up to your terminal’s history limit.
+
+At supported sizes (40 columns × 12 rows or larger), the preview uses up to eight short rows so Pan can remove them even after a resize. The settled reply uses the window width. Pan can break prose at spaces and put a request after a long URL on its own line. Those display breaks stay when you widen the window. Long tokens and fenced code use terminal wrapping. Drag selection can include display breaks and markers. Use Ctrl-Y for the original logical lines.
+
+In the daily terminal, bracketed paste converts CRLF and lone carriage returns into line feeds. Pasted text stays in the draft. Alt-Enter inserts another line. Press Enter separately to submit.
 
 - `:context`: inspect retained context summary.
 - `:details` shows the full native sandbox policy digest, individual tool results and errors. Successful and failed calls are counted separately. If a task stops after a possible workspace change, inspect the named replay and workspace before trying again.

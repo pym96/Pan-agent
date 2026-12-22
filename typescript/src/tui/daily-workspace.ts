@@ -3,7 +3,7 @@ import { SkillReview } from './skill-review.ts';
 import { skillRequests } from '../runtime/repository-overview.ts';
 import { copyOutput } from './copy-output.ts';
 import { credentialGuidance } from './credential-guidance.ts';
-import { markdownRows, paintMarkdown } from './markdown.ts';
+import { markdownRows, paintMarkdown, type StyledCell } from './markdown.ts';
 import { StringDecoder } from 'node:string_decoder';
 import type { ReadStream, WriteStream } from 'node:tty';
 import { readdir, lstat } from 'node:fs/promises';
@@ -14,7 +14,7 @@ import type { SessionObservation, TaskRunResult } from '../runtime/session.ts';
 import type { SessionProgress } from '../runtime/agent-kernel.ts';
 import type { TuiOptions } from './tui.ts';
 import { terminalText, attachWorkspace, skillDetails } from './presentation.ts';
-import { DailyEditor, clip, clipCells, wrap, graphemes, width } from './daily-editor.ts';
+import { DailyEditor, clip, wrap, graphemes, width } from './daily-editor.ts';
 import { FramedInput } from './framed-input.ts';
 import { ToolActivity } from './tool-activity.ts';
 import type { InputKey } from './terminal-input.ts';
@@ -26,6 +26,70 @@ type FrameRow={text:string;kind?:string;painted?:boolean};
 type Overlay={title:string;lines:string[];offset:number;focus:Focus;assistantText?:string;copyLines?:()=>readonly string[];
  answerLayout?:{source:string;columns:number;rows:string[]}};
 type Picker={editor:DailyEditor;names:readonly string[];index:number;loading:boolean;capturing:boolean;abort:AbortController};
+// A terminal without emoji joining can render each component separately.
+function physicalWidth(g:string):number {
+ if(g.length===1)return width(g);
+ return Math.max(width(g),Array.from(g).reduce((n,p)=>n+width(p),0));
+}
+
+function fitLine(text:string,columns:number):string {
+ let line='',used=0;
+ for(const g of graphemes(text)){
+  used+=physicalWidth(g);
+  if(used>columns)break;
+  line+=g;
+ }
+ return line.replace(/ · *$/,'');
+}
+
+// Insert display breaks only when a space precedes a word that fits on a
+// fresh row. Opaque tokens and code still wrap and reflow in the terminal.
+function proseRows(cells:StyledCell[],columns:number,preview=false):StyledCell[][] {
+ const rows:StyledCell[][]=[];
+ let row:StyledCell[]=[],used=2;
+ const flush=()=>{rows.push(row);row=[];used=2;};
+ const size=preview?physicalWidth:width;
+ // Keep a short request after a long leading URL together on its own line.
+ const leadingUrl=cells.slice(0,8).map(c=>c.text).join('').match(/^https?:\/\//i);
+ const urlBreak=leadingUrl&&cells.reduce((n,c)=>n+size(c.text),2)>columns
+  ?cells.findIndex(c=>c.text===' '):-1;
+ for(let i=0;i<cells.length;i++){
+  const cell=cells[i]!;
+  if(cell.text===' '&&cell.style!=='code'&&row.length){
+   let word=0;
+   for(let j=i+1;j<cells.length&&cells[j]!.text!==' '&&word<=columns;j++)word+=size(cells[j]!.text);
+   if(i===urlBreak||(word&&word<=columns-2&&used+1+word>columns)){flush();continue;}
+  }
+  const span=size(cell.text);
+  if(preview&&span>columns-2){
+   if(row.length)flush();
+   row.push({text:'…'});used++;continue;
+  }
+  if(used+span>columns){
+   if(preview)flush();
+   else used=0;
+  }
+  row.push(cell);used+=span;
+ }
+ if(row.length||!rows.length)flush();
+ return rows;
+}
+
+// Bound both work and output per refresh. Dropping the first cluster of a
+// truncated prefix avoids starting on a partial surrogate or combining mark.
+function previewRows(source:string,limit:number):string[] {
+ if(/[\ud800-\udbff]$/.test(source))source=source.slice(0,-1);
+ const suffix=source.length<=1024?source:graphemes(source.slice(-1024)).slice(1).join('');
+ const lines=suffix.replace(/\n+$/,'').split('\n').slice(-limit);
+ const rows=lines.flatMap(line=>{
+  const cells=graphemes(terminalText(line)).map(text=>({text}));
+  // Every row above the draft must survive a resize to 40 columns as
+  // exactly one physical row. Otherwise cursor-up could erase history.
+  return proseRows(cells,39,true).map(row=>'│ '+row.map(c=>c.text).join(''));
+ });
+ return rows.slice(-limit);
+}
+
 /** TTY-only projection. Session, capture authority and archive implementation remain external. */
 export class DailyWorkspace {
  readonly editor=new DailyEditor();
@@ -46,7 +110,9 @@ export class DailyWorkspace {
  runId='none';
  private committed=0;
  private modal=false;
- private active?:Entry;private closing=false;private turnText='';
+ private active?:Entry;private closing=false;private liveTail='';
+ private previewHeight=0;
+ private refresh?:NodeJS.Immediate;
  private readonly input:ReadStream;private readonly output:WriteStream;
  private barrier=false;private readonly raw:boolean;
  private replaying=false;
@@ -74,7 +140,7 @@ export class DailyWorkspace {
   });
  }
  start():void {this.input.setRawMode(true);this.output.write('\x1b[?2004h\x1b[?25h\r'+this.header()+'\r\n'+this.intro().join('\r\n')+'\r\n');this.input.on('data',this.data);this.input.on('end',this.end);this.output.on('resize',this.resize);this.input.resume();this.draw();}
- dispose():void {this.closeSkills();this.picker?.abort.abort();this.input.off('data',this.data);this.input.off('end',this.end);this.output.off('resize',this.resize);this.input.setRawMode(this.raw);this.input.pause();this.output.write(this.primaryLine()+this.commitTranscript()+'\x1b[0m\x1b[?2004l\x1b[?25h');if(this.lastCopyFile)this.output.write(`Last copied text file: ${terminalText(this.lastCopyFile)}\n`);this.output.write(`Pan closed · Run ${terminalText(this.runId)} · Archives ${terminalText(this.options.archiveStore?.root??'not configured')}\n`);}
+ dispose():void {this.clearRefresh();this.phase='closed';this.closeSkills();this.picker?.abort.abort();this.input.off('data',this.data);this.input.off('end',this.end);this.output.off('resize',this.resize);this.input.setRawMode(this.raw);this.input.pause();this.output.write(this.primaryLine()+this.commitTranscript()+'\x1b[0m\x1b[?2004l\x1b[?25h');if(this.lastCopyFile)this.output.write(`Last copied text file: ${terminalText(this.lastCopyFile)}\n`);this.output.write(`Pan closed · Run ${terminalText(this.runId)} · Archives ${terminalText(this.options.archiveStore?.root??'not configured')}\n`);}
  private readonly resize=()=>this.draw();
  exitCode = 0;
  readonly interruptAndExit = () => {
@@ -308,14 +374,39 @@ export class DailyWorkspace {
   if(this.overlay===view)this.draw();
  }
  private observe(event:SessionObservation):void {
-  if(event.type==='run.started'){this.runId=event.runId;this.task=event.task;this.activityEntry=undefined;const decoded=decodeTaskInput(event.task);this.history.push(decoded?.prompt??event.task);if(this.historyIndex!==undefined)this.restoreHistory();this.entries.push({role:'You',text:decoded?.prompt??event.task,bindings:skillDetails(decoded),status:decoded?`${decoded.attachments.length} attached snapshot(s)`:''});this.active={role:'Pan',text:'',status:event.taskKind==='repository_overview'?'Reading public repository':'Waiting for model'};this.entries.push(this.active);}
-  if(event.type==='model.turn_started'){this.turnText='';if(this.active){this.active.text='';this.active.status='Responding · provisional';}}
-  if(event.type==='model.turn_settled'&&this.active){if(!event.failure)this.active.text=event.text;this.active.status=event.failure?'Partial response':'Response received · provisional';const hint=credentialGuidance(event.failure,this.options.provider,this.options.credentialSource);if(hint){this.entries.push({role:'Notice',status:'Configuration required',text:hint});}}
-  if(event.type==='tool.started'&&event.runId===this.runId){if(!this.activityEntry||this.activities.get(this.activityEntry)?.runId!==event.runId){const entry:Entry={role:'Tool',text:'',status:'Activity'};this.entries.push(entry);this.activityEntry=entry;this.activities.set(entry,new ToolActivity(event.runId));}this.activities.get(this.activityEntry)!.observe(event);this.updateActivity();}
+  if(event.type==='run.started'){this.liveTail='';this.runId=event.runId;this.task=event.task;this.activityEntry=undefined;const decoded=decodeTaskInput(event.task);this.history.push(decoded?.prompt??event.task);if(this.historyIndex!==undefined)this.restoreHistory();this.entries.push({role:'You',text:decoded?.prompt??event.task,bindings:skillDetails(decoded),status:decoded?`${decoded.attachments.length} attached snapshot(s)`:''});this.active={role:'Pan',text:'',status:event.taskKind==='repository_overview'?'Reading public repository':'Waiting for model'};this.entries.push(this.active);}
+  if(event.type==='model.turn_started'&&this.active){
+   this.liveTail='';this.active.text='';this.active.status='Waiting for model';
+  }
+  if(event.type==='model.turn_settled'&&this.active){
+   this.active.text=event.failure?'':event.text;
+   this.liveTail=this.active.text.slice(-2048);
+   this.active.status=event.failure?'Partial response':'Received · provisional';
+   const hint=credentialGuidance(event.failure,this.options.provider,this.options.credentialSource);
+   if(hint)this.entries.push({role:'Notice',status:'Configuration required',text:hint});
+  }
+  if(event.type==='tool.started'&&event.runId===this.runId){
+   this.liveTail='';if(this.active)this.active.status='Tool activity';
+   if(!this.activityEntry||this.activities.get(this.activityEntry)?.runId!==event.runId){const entry:Entry={role:'Tool',text:'',status:'Activity'};this.entries.push(entry);this.activityEntry=entry;this.activities.set(entry,new ToolActivity(event.runId));}this.activities.get(this.activityEntry)!.observe(event);this.updateActivity();}
   if(event.type==='tool.settled'&&this.activityEntry&&this.activities.get(this.activityEntry)?.runId===event.runId){this.activities.get(this.activityEntry)!.observe(event);this.updateActivity();}
   this.draw();
  }
- private progress(event:SessionProgress):void {if(!this.active)return;this.turnText+=event.text;this.active.text=this.turnText;this.draw();}
+ private clearRefresh():void {
+  if(this.refresh)clearImmediate(this.refresh);
+  this.refresh=undefined;
+ }
+ private progress(event:SessionProgress):void {
+  if(!this.active||this.phase==='cancelling'||this.phase==='closed')return;
+  const first=!this.liveTail;
+  this.active.status='Responding · provisional';
+  this.active.text+=event.text;
+  this.liveTail=(this.liveTail+event.text.slice(-2048)).slice(-2048);
+  // Paint first text synchronously and coalesce bursts without delaying
+  // input, tool changes, or settlement. No pending paint survives a draw.
+  if(this.modal)return;
+  if(first)this.draw();
+  else this.refresh??=setImmediate(()=>this.draw());
+ }
  private settle(result:TaskRunResult):void {
   const activity=this.activityEntry && this.activities.get(this.activityEntry);
   activity?.seal();
@@ -328,7 +419,10 @@ export class DailyWorkspace {
   }
   const status=result.status==='completed'?(evidence?'Model turn ended':'Completed'):`Partial response · ${terminalText(result.status)}`;
   if(this.active){
-   if(result.finalText)this.active.text=result.finalText;
+   this.liveTail='';
+   // Keep any returned partial result. An empty result must also
+   // replace the transient preview on cancellation or failure.
+   this.active.text=result.finalText;
    this.active.status=status;
    this.active=undefined;
   }
@@ -339,7 +433,9 @@ export class DailyWorkspace {
  private primaryLine():string {
   const restore=this.modal?'\x1b[?1049l':'';
   this.modal=false;
-  return restore+'\r\x1b[2K';
+  const up=this.previewHeight?'\x1b['+this.previewHeight+'A':'';
+  this.previewHeight=0;
+  return restore+'\r'+up+'\x1b[J';
  }
  private header():string {
   const host=this.options.executionMode==='trusted-local'?' · HOST (trusted-local)':'';
@@ -349,25 +445,67 @@ export class DailyWorkspace {
  private assistantRows(source:string,columns:number):string[] {
   return markdownRows(source,columns).map(row=>'│ '+paintMarkdown(row.cells,columns,this.color).text);
  }
+ private label(text:string,user=false):string {
+  if(!this.color)return text;
+  return (user?'\x1b[1;36m':'\x1b[1m')+text+'\x1b[0m';
+ }
  private commitTranscript():string {
   const lines:string[]=[];
+  const columns=Math.max(40,this.output.columns??80);
   while(this.committed<this.entries.length){
    const entry=this.entries[this.committed]!;
    if(entry===this.active)break;
    const role=this.activities.has(entry)?'Tools':entry.role;
-   lines.push(`${role} · ${entry.status}`);
-   // The terminal wraps logical lines and reflows them when the window changes.
+   lines.push('',this.label([role,entry.status].filter(Boolean).join(' · '),role==='You'));
    if(entry.role==='Pan'){
-    for(const line of this.assistantRows(entry.text,Infinity))lines.push(line);
+    for(const {cells} of markdownRows(entry.text,Infinity)){
+     for(const row of proseRows(cells,columns))lines.push('│ '+paintMarkdown(row,Infinity,this.color).text);
+    }
+   }else if(entry.role==='You'){
+    let fence=false;
+    for(const line of entry.text.split('\n')){
+     const safe=terminalText(line);
+     const marker=/^ {0,3}(`{3,}|~{3,})/.test(line);
+     if(marker||fence||/^    /.test(line))lines.push('› '+safe);
+     else for(const row of proseRows(graphemes(safe).map(text=>({text})),columns))lines.push('› '+row.map(c=>c.text).join(''));
+     if(marker)fence=!fence;
+    }
    }else if(this.activities.has(entry))lines.push('│ '+entry.text);
    else for(const line of entry.text.split('\n'))lines.push('│ '+terminalText(line));
    this.committed++;
   }
   return lines.length?lines.join('\r\n')+'\r\n':'';
  }
+ private liveRows():string[] {
+  const active=this.active;
+  if(!this.supported()||this.phase==='cancelling')return [];
+  if(!active)return [];
+  if(active.status==='Tool activity'){
+   const summary=this.activityEntry&&this.activities.get(this.activityEntry)?.summary;
+   return ['',this.label(fitLine('Tools · '+(summary||'Activity'),39))];
+  }
+  const heading=this.label('Pan · '+active.status);
+  if(!this.liveTail)return ['',heading];
+  const limit=Math.min(8,Math.floor((this.output.rows??24)/3));
+  return ['',heading,...previewRows(this.liveTail,limit),''];
+ }
  private drawConversation(columns:number, view:ReturnType<DailyEditor['visual']>):void {
   const current=view.lines[view.row]??'';
-  const prompt='> '+current;
+  // Keep the word at the left edge intact when this one-line window
+  // starts mid-word. Cursor/navigation coordinates stay in editor space.
+  let context='',extra=0;
+  const previous=view.lines[view.row-1];
+  if(previous&&current){
+   const prefix=graphemes(previous);
+   const budget=columns-3-graphemes(current).reduce((n,g)=>n+physicalWidth(g),0);
+   let cells=0,start=prefix.length;
+   for(let i=prefix.length-1;i>=0&&cells<=budget;i--){
+    if(prefix[i]===' '){extra=cells;start=i+1;}
+    cells+=physicalWidth(prefix[i]!);
+   }
+   context=prefix.slice(start).join('');
+  }
+  const prompt='> '+context+current;
   const state=`  · ${this.focus} · ${this.phase} · `;
   let info=this.notice;
   if(!this.supported())info='Pan · Resize terminal (min 40 x 12)';
@@ -376,29 +514,20 @@ export class DailyWorkspace {
   else if(this.focus==='transcript'){
    const tools=this.entries.filter(e=>e.role==='Tool');
    info=tools.length?`Tool activity ${this.toolCursor+1}/${tools.length} · Enter to inspect`:'Enter: Run details';
-  }else if(this.active){
-   const activity=this.activityEntry&&this.activities.get(this.activityEntry);
-   // The model may replace a provisional turn. Only settled output enters
-   // scrollback; show the tail of the current line as deltas arrive.
-   const response=this.active.text.trimEnd();
-   if(this.phase==='cancelling')info=this.notice;
-   else if(response){
-    const lastLine=response.slice(Math.max(response.lastIndexOf('\n')+1,response.length-columns*4));
-    const tail=graphemes(terminalText(lastLine));
-    let available=columns-clipCells(prompt+state+'Pan · ',columns).used;
-    let start=tail.length;
-    while(start>0&&width(tail[start-1]!)<=available)available-=width(tail[--start]!);
-    info='Pan · '+tail.slice(start).join('');
-   }else info=activity?.runId===this.runId?activity.summary:this.active.status;
-  }else if(this.historyIndex!==undefined)info='History draft — not submitted';
+  }else if(this.phase==='cancelling')info=this.notice;
+  else if(this.active)info='Ctrl-C cancel';
+  else if(this.historyIndex!==undefined)info='History draft — not submitted';
   else if(current)info='Not submitted · Enter Send';
   const prefix=this.primaryLine()+this.commitTranscript();
+  const preview=this.liveRows();
+  this.previewHeight=preview.length;
   const chips=this.selected.length?' '+this.chips().join(' '):'';
-  const line=clip(this.supported()?prompt+state+info+chips:info,columns);
-  const column=Math.min(columns-1,view.col+2);
-  this.output.write(prefix+line+'\r'+(column?`\x1b[${column}C`:'')+'\x1b[?25h');
+  const line=fitLine(this.supported()?prompt+state+info+chips:info,columns-1);
+  const column=Math.min(columns-1,view.col+extra+2);
+  this.output.write(prefix+[...preview,line].join('\r\n')+'\r'+(column?`\x1b[${column}C`:'')+'\x1b[?25h');
  }
  draw():void {
+  this.clearRefresh();
   if(this.phase==='closed')return;
   const w=Math.max(1,this.output.columns??80),h=Math.max(1,this.output.rows??24);
   const view=this.editor.visual(Math.max(1,w-3));
@@ -407,7 +536,7 @@ export class DailyWorkspace {
   }
   // Temporary, potentially sensitive views occupy a separate buffer. The
   // primary line and its terminal-owned scrollback survive opening and resize.
-  const enter=this.modal?'':'\r\x1b[2K\x1b[?1049h';
+  const enter=this.modal?'':this.primaryLine()+'\x1b[?1049h';
   this.modal=true;
   const composer=Math.min(view.lines.length,Math.max(1,Math.floor(h/3)));
   const rows:FrameRow[]=[];

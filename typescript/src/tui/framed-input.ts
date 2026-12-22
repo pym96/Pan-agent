@@ -27,7 +27,12 @@ export class FramedInput {
   if(this.mode==='paste'){
    this.pasteTail+=c;
    while(this.pasteTail&&!END_PASTE.startsWith(this.pasteTail)){if(!this.drop)this.pasteText+=this.pasteTail[0];this.pasteTail=this.pasteTail.slice(1);}
-   if(this.pasteTail===END_PASTE){const text=this.pasteText,drop=this.drop;this.pasteTail='';this.pasteText='';this.reset();if(!drop)this.emit({type:'paste',text});}
+   if(this.pasteTail===END_PASTE){
+    const text=this.pasteText,drop=this.drop;
+    this.pasteTail='';this.pasteText='';this.reset();
+    // Normalize only after the complete frame, even when CRLF was split.
+    if(!drop)this.emit({type:'paste',text:text.replace(/\r\n?/g,'\n')});
+   }
    return;
   }
   // These physical commands remain effective even while draining any non-paste frame.
