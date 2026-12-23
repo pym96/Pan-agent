@@ -485,7 +485,7 @@ export class DailyWorkspace {
   return this.color?'\x1b[1m'+text+'\x1b[0m':text;
  }
  private promptRows(heading:string,text:string,columns:number):string[] {
-  const rows=[this.color?'  '+heading:'── '+heading+' ────'];
+  const rows=[this.color?'\x1b[1m  '+heading+'\x1b[22m':'── '+heading+' ────'];
   let fence=false;
   for(const line of text.split('\n')){
    const safe=terminalText(line);
@@ -494,26 +494,11 @@ export class DailyWorkspace {
    else for(const row of proseRows(graphemes(safe).map(text=>({text})),columns))rows.push('› '+row.map(c=>c.text).join(''));
    if(marker)fence=!fence;
   }
-  if(!this.color)return rows;
-  // Erase in the band color rather than printing spaces into selection
-  // and scrollback. Keep the native soft wrap of URLs and source code.
-  return rows.map((row,i)=>{
-   const style='\x1b[38;5;231;48;5;24m'+(i===0?'\x1b[1m':'');
-   // Pre-fill rows that fit. Some terminals leave the cursor on the
-   // last glyph at the margin, where a trailing erase could remove it.
-   let tail=0;
-   if(physicalWidth(row)>columns){
-    for(const glyph of graphemes(row)){
-     const cells=width(glyph);
-     tail=tail+cells>columns?cells:tail+cells;
-    }
-   }
-   const painted=tail>0&&tail<columns ? row+'\x1b[K' : '\x1b[K'+row;
-   return style+painted+'\x1b[0m';
-  });
+  return rows;
  }
  private commitTranscript():string {
-  const lines:string[]=[];
+  const output:string[]=[];
+  const line=(text='')=>output.push(text,'\r\n');
   const columns=Math.max(40,this.output.columns??80);
   while(this.committed<this.entries.length){
    const entry=this.entries[this.committed]!;
@@ -521,20 +506,25 @@ export class DailyWorkspace {
    this.committed++;
    const role=this.activities.has(entry)?'Tools':entry.role;
    const heading=[role,entry.status].filter(Boolean).join(' · ');
-   lines.push('');
+   line();
    if(role==='You'){
-    for(const row of this.promptRows(heading,entry.text,columns))lines.push(row);
+    // primaryLine already cleared this unused tail. Tint it before
+    // writing, then clear only the unused part after the final CRLF.
+    // The terminal owns soft wrapping, including the last column.
+    if(this.color)output.push('\x1b[38;5;231;48;5;24m\x1b[J');
+    for(const row of this.promptRows(heading,entry.text,columns))line(row);
+    if(this.color)output.push('\x1b[0m\x1b[J');
     continue;
    }
-   lines.push(this.label(heading));
+   line(this.label(heading));
    if(entry.role==='Pan'){
     for(const {cells} of markdownRows(entry.text,Infinity)){
-     for(const row of proseRows(cells,columns))lines.push('│ '+paintMarkdown(row,Infinity,this.color).text);
+     for(const row of proseRows(cells,columns))line('│ '+paintMarkdown(row,Infinity,this.color).text);
     }
-   }else if(this.activities.has(entry))lines.push('│ '+entry.text);
-   else for(const line of entry.text.split('\n'))lines.push('│ '+terminalText(line));
+   }else if(this.activities.has(entry))line('│ '+entry.text);
+   else for(const text of entry.text.split('\n'))line('│ '+terminalText(text));
   }
-  return lines.length?lines.join('\r\n')+'\r\n':'';
+  return output.join('');
  }
  private liveRows():string[] {
   const active=this.active;

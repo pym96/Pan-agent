@@ -412,10 +412,21 @@ for(const mode of ['color','NO_COLOR','dumb'])test(`submitted prompt blocks rema
   }finally{process.env=prior;}
   ui.start();
   t.after(()=>{ui.dispose();terminal.dispose();});
-  const tasks=['Hi','https://example.org/'+'x'.repeat(columns)+'\n\n两个选择 👩‍💻\n'+'y'.repeat(columns-3)+'Z\n\x1b[0m'];
+  // Before any scroll, a terminal can wrap a joined emoji that the
+  // width model counts as a single glyph. Scrolling can hide this gap
+  // by filling new rows with the active background color.
+  const tasks=['👨‍👨‍👦‍👦'+'q'.repeat(columns-5)+'Z','Hi','https://example.org/'+'x'.repeat(columns)+'\n\n两个选择 👩‍💻\n'+'y'.repeat(columns-3)+'Z\n\x1b[0m'];
   for(const [index,task] of tasks.entries()){
    const runId=String(index);
    presentation.observe({type:'run.started',runId,task} as never);
+   if(index===0&&mode==='color'&&columns===100){
+    await new Promise<void>(done=>terminal.write('',done));
+    const buffer=terminal.buffer.normal;
+    assert.equal(buffer.baseY,0);
+    const end=Array.from({length:buffer.length},(_,i)=>buffer.getLine(i)!).find(l=>l.translateToString(true).endsWith('Z'))!;
+    assert.equal(end.isWrapped,true);
+    assert.equal(end.getCell(columns-1)!.isBgDefault(),false,'full band on fresh continuation');
+   }
    presentation.settle({runId,status:'completed',finalText:'Answer **'+index+'**',toolCalls:0} as never);
   }
   await new Promise<void>(done=>terminal.write('',done));
@@ -423,7 +434,7 @@ for(const mode of ['color','NO_COLOR','dumb'])test(`submitted prompt blocks rema
   const lines=Array.from({length:buffer.length},(_,i)=>buffer.getLine(i)!);
   const text=lines.map(line=>line.translateToString(true));
   const headers=text.flatMap((line,i)=>line.includes('You')?[i]:[]);
-  assert.equal(headers.length,2);
+  assert.equal(headers.length,tasks.length);
   assert.ok(text.includes('› '+'y'.repeat(columns-3)+'Z'),'last cell intact');
   assert.ok(text.includes('› \\u001b[0m'));
   assert.deepEqual(ui.history,tasks);
