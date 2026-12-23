@@ -481,9 +481,36 @@ export class DailyWorkspace {
  private assistantRows(source:string,columns:number):string[] {
   return markdownRows(source,columns).map(row=>'│ '+paintMarkdown(row.cells,columns,this.color).text);
  }
- private label(text:string,user=false):string {
-  if(!this.color)return text;
-  return (user?'\x1b[1;36m':'\x1b[1m')+text+'\x1b[0m';
+ private label(text:string):string {
+  return this.color?'\x1b[1m'+text+'\x1b[0m':text;
+ }
+ private promptRows(heading:string,text:string,columns:number):string[] {
+  const rows=[this.color?'  '+heading:'── '+heading+' ────'];
+  let fence=false;
+  for(const line of text.split('\n')){
+   const safe=terminalText(line);
+   const marker=/^ {0,3}(```|~{3,})/.test(line);
+   if(marker||fence||/^    /.test(line))rows.push('› '+safe);
+   else for(const row of proseRows(graphemes(safe).map(text=>({text})),columns))rows.push('› '+row.map(c=>c.text).join(''));
+   if(marker)fence=!fence;
+  }
+  if(!this.color)return rows;
+  // Erase in the band color rather than printing spaces into selection
+  // and scrollback. Keep the native soft wrap of URLs and source code.
+  return rows.map((row,i)=>{
+   const style='\x1b[38;5;231;48;5;24m'+(i===0?'\x1b[1m':'');
+   // Pre-fill rows that fit. Some terminals leave the cursor on the
+   // last glyph at the margin, where a trailing erase could remove it.
+   let tail=0;
+   if(physicalWidth(row)>columns){
+    for(const glyph of graphemes(row)){
+     const cells=width(glyph);
+     tail=tail+cells>columns?cells:tail+cells;
+    }
+   }
+   const painted=tail>0&&tail<columns ? row+'\x1b[K' : '\x1b[K'+row;
+   return style+painted+'\x1b[0m';
+  });
  }
  private commitTranscript():string {
   const lines:string[]=[];
@@ -491,24 +518,21 @@ export class DailyWorkspace {
   while(this.committed<this.entries.length){
    const entry=this.entries[this.committed]!;
    if(entry===this.active)break;
+   this.committed++;
    const role=this.activities.has(entry)?'Tools':entry.role;
-   lines.push('',this.label([role,entry.status].filter(Boolean).join(' · '),role==='You'));
+   const heading=[role,entry.status].filter(Boolean).join(' · ');
+   lines.push('');
+   if(role==='You'){
+    for(const row of this.promptRows(heading,entry.text,columns))lines.push(row);
+    continue;
+   }
+   lines.push(this.label(heading));
    if(entry.role==='Pan'){
     for(const {cells} of markdownRows(entry.text,Infinity)){
      for(const row of proseRows(cells,columns))lines.push('│ '+paintMarkdown(row,Infinity,this.color).text);
     }
-   }else if(entry.role==='You'){
-    let fence=false;
-    for(const line of entry.text.split('\n')){
-     const safe=terminalText(line);
-     const marker=/^ {0,3}(`{3,}|~{3,})/.test(line);
-     if(marker||fence||/^    /.test(line))lines.push('› '+safe);
-     else for(const row of proseRows(graphemes(safe).map(text=>({text})),columns))lines.push('› '+row.map(c=>c.text).join(''));
-     if(marker)fence=!fence;
-    }
    }else if(this.activities.has(entry))lines.push('│ '+entry.text);
    else for(const line of entry.text.split('\n'))lines.push('│ '+terminalText(line));
-   this.committed++;
   }
   return lines.length?lines.join('\r\n')+'\r\n':'';
  }

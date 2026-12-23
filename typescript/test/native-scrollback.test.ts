@@ -308,7 +308,7 @@ test('the primary terminal separates live turns from input and commits only the 
  presentation.settle({runId:'r',status:'completed',finalText:task+'\nfinal answer',toolCalls:1} as never);
  const history=await screen();
  assert.match(history,/earlier shell output/);
- assert.match(history,/\nYou\n› https:/);
+ assert.match(history,/\n(?:  You|── You ─+)\n› https:/);
  assert.equal(history.match(/article/g)?.length,2);
  assert.match(history,/\n\nPan · Completed\n│ /);
  assert.equal(history.split('final answer').length,2);
@@ -322,7 +322,7 @@ test('the primary terminal separates live turns from input and commits only the 
   input.write('\x15');
   show('run.started',{runId,task:prompt});
   presentation.settle({runId,status:'completed',finalText:prompt,toolCalls:0} as never);
-  const latest=(await screen()).split('\nYou\n').at(-1)!;
+  const latest=(await screen()).split(/\n(?:  You|── You ─+)\n/).at(-1)!;
   assert.equal(latest.match(/article/g)?.length,4,latest);
   assert.match(latest,/› articulate this article for me/);
   assert.match(latest,/│ articulate this article for me/);
@@ -392,4 +392,66 @@ test('removable rows survive wide glyphs, joined emoji and Ctrl-U without touchi
  assert.match(result,/shell line/);
  assert.equal(result.match(/final answer/g)?.length,7);
  assert.doesNotMatch(result,/TEMP_MARK|SECRET|TAIL|👩|provisional/);
+});
+
+for(const mode of ['color','NO_COLOR','dumb'])test(`submitted prompt blocks remain distinct across turns in ${mode}`,async t=>{
+ for(const columns of [40,100]){
+  const rows=columns===40?12:24;
+  const terminal=new headless.Terminal({cols:columns,rows,scrollback:500,allowProposedApi:true});
+  const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode(v:boolean){this.isRaw=v;}});
+  const output=Object.assign(new PassThrough(),{isTTY:true,columns,rows});
+  let raw='';
+  output.on('data',chunk=>{raw+=chunk;terminal.write(chunk);});
+  const presentation=createCompactPresentation();
+  const prior=process.env;
+  let ui:DailyWorkspace;
+  try{
+   process.env={...prior,TERM:mode==='dumb'?'dumb':'xterm-256color'};
+   if(mode==='NO_COLOR')process.env.NO_COLOR='';else delete process.env.NO_COLOR;
+   ui=new DailyWorkspace({input,output,presentation,session:{},model:'demo',provider:'demo',workspace:'/tmp'} as unknown as TuiOptions);
+  }finally{process.env=prior;}
+  ui.start();
+  t.after(()=>{ui.dispose();terminal.dispose();});
+  const tasks=['Hi','https://example.org/'+'x'.repeat(columns)+'\n\n两个选择 👩‍💻\n'+'y'.repeat(columns-3)+'Z\n\x1b[0m'];
+  for(const [index,task] of tasks.entries()){
+   const runId=String(index);
+   presentation.observe({type:'run.started',runId,task} as never);
+   presentation.settle({runId,status:'completed',finalText:'Answer **'+index+'**',toolCalls:0} as never);
+  }
+  await new Promise<void>(done=>terminal.write('',done));
+  const buffer=terminal.buffer.normal;
+  const lines=Array.from({length:buffer.length},(_,i)=>buffer.getLine(i)!);
+  const text=lines.map(line=>line.translateToString(true));
+  const headers=text.flatMap((line,i)=>line.includes('You')?[i]:[]);
+  assert.equal(headers.length,2);
+  assert.ok(text.includes('› '+'y'.repeat(columns-3)+'Z'),'last cell intact');
+  assert.ok(text.includes('› \\u001b[0m'));
+  assert.deepEqual(ui.history,tasks);
+  for(const [turn,start] of headers.entries()){
+   const answer=text.indexOf('Pan · Completed',start);
+   assert.ok(answer>start+2);
+   assert.equal(text[answer-1],'');
+   assert.equal(text[answer+1],'│ Answer '+turn);
+   if(mode!=='color'){
+    assert.match(text[start]!,/^── You ──/);
+    assert.doesNotMatch(raw,/\x1b\[[0-9;]*m/);
+    continue;
+   }
+   const first=lines[start]!.getCell(0)!;
+   assert.equal(first.isBgDefault(),false);
+   for(let i=start;i<(headers[turn+1]??lines.length);i++){
+    const user=i<answer-1;
+    for(let x=0;x<columns;x++){
+     const cell=lines[i]!.getCell(x)!;
+     assert.equal(cell.isBgDefault(),!user,`background at ${i},${x}`);
+     if(!user)continue;
+     assert.equal(cell.getBgColor(),first.getBgColor());
+     if(cell.getChars().trim()){
+      assert.equal(cell.isFgDefault(),false);
+      assert.notEqual(cell.getFgColor(),cell.getBgColor());
+     }
+    }
+   }
+  }
+ }
 });
