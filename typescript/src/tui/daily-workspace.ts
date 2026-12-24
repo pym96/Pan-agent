@@ -20,6 +20,8 @@ import { ToolActivity } from './tool-activity.ts';
 import type { InputKey } from './terminal-input.ts';
 import type { ApprovalRequest, ApprovalDecision, ApprovalChoice } from '../runtime/authorization.ts';
 
+const minimumColumns=40;
+
 type Focus='composer'|'attachments'|'transcript';
 type Entry={role:'You'|'Pan'|'Tool'|'Notice';text:string;status:string;bindings?:string[]};
 type FrameRow={text:string;kind?:string;painted?:boolean};
@@ -113,17 +115,30 @@ function proseRows(cells:StyledCell[],columns:number,preview=false):StyledCell[]
 
 // Bound both work and output per refresh. Dropping the first cluster of a
 // truncated prefix avoids starting on a partial surrogate or combining mark.
-function previewRows(source:string,limit:number):string[] {
+function previewRows(source:string,limit:number,columns:number):string[] {
  if(/[\ud800-\udbff]$/.test(source))source=source.slice(0,-1);
  const suffix=source.length<=1024?source:graphemes(source.slice(-1024)).slice(1).join('');
  const lines=suffix.replace(/\n+$/,'').split('\n').slice(-limit);
  const rows=lines.flatMap(line=>{
   const cells=graphemes(terminalText(line)).map(text=>({text}));
-  // Every row above the draft must survive a resize to 40 columns as
-  // exactly one physical row. Otherwise cursor-up could erase history.
-  return proseRows(cells,39,true).map(row=>'│ '+row.map(c=>c.text).join(''));
+  return proseRows(cells,columns-1,true).map(row=>'│ '+row.map(c=>c.text).join(''));
  });
  return rows.slice(-limit);
+}
+
+// On shrink, xterm reflows history but leaves the cursor's active line
+// to the application. Keep the first wide row through the draft joined by
+// native soft wraps so the removable area keeps its physical row count.
+// CHA puts a blank in the reserved last cell. The next printable glyph
+// triggers wrapping, including on the empty spacer before the draft.
+function previewFrame(rows:string[],columns:number):string {
+ let continuation=false;
+ return rows.map((row,index)=>{
+  // The gap and styled heading always fit the minimum supported width.
+  if(index>=2&&physicalWidth(row)>=minimumColumns)continuation=true;
+  if(!continuation)return row+'\r\n';
+  return (row||' ')+'\x1b['+columns+'G ';
+ }).join('');
 }
 
 /** TTY-only projection. Session, capture authority and archive implementation remain external. */
@@ -209,7 +224,7 @@ export class DailyWorkspace {
   const next=Math.max(0,this.historyIndex+delta);if(next>=this.history.length){this.restoreHistory();return;}
   this.historyIndex=next;this.editor.text=this.history[next]!;this.editor.caret=delta<0?0:this.editor.text.length;this.selected=[];this.chip=0;this.notice='History draft — not submitted';
  }
- private supported():boolean{return (this.output.columns??80)>=40&&(this.output.rows??24)>=12;}
+ private supported():boolean{return (this.output.columns??80)>=minimumColumns&&(this.output.rows??24)>=12;}
  private cancel():void {
   if(this.phase!=='running')return;
   this.phase='cancelling';
@@ -499,7 +514,7 @@ export class DailyWorkspace {
  private commitTranscript():string {
   const output:string[]=[];
   const line=(text='')=>output.push(text,'\r\n');
-  const columns=Math.max(40,this.output.columns??80);
+  const columns=Math.max(minimumColumns,this.output.columns??80);
   while(this.committed<this.entries.length){
    const entry=this.entries[this.committed]!;
    if(entry===this.active)break;
@@ -526,7 +541,7 @@ export class DailyWorkspace {
   }
   return output.join('');
  }
- private liveRows():string[] {
+ private liveRows(columns:number):string[] {
   const active=this.active;
   if(!this.supported()||this.phase==='cancelling')return [];
   if(!active)return [];
@@ -534,12 +549,12 @@ export class DailyWorkspace {
    const activity=this.activityEntry&&this.activities.get(this.activityEntry);
    const action=activity?.liveAction??'Activity';
    const label='Tools · '+action;
-   return ['',this.label(physicalWidth(label)<=39?label:'Tools · View activity')];
+   return ['',this.label(physicalWidth(label)<minimumColumns?label:'Tools · View activity')];
   }
   const heading=this.label('Pan · '+active.status);
   if(!this.liveTail)return ['',heading];
   const limit=Math.min(8,Math.floor((this.output.rows??24)/3));
-  return ['',heading,...previewRows(this.liveTail,limit),''];
+  return ['',heading,...previewRows(this.liveTail,limit,columns),''];
  }
  private drawConversation(columns:number, view:ReturnType<DailyEditor['visual']>):void {
   const {left,right}=draftWindow(view,columns-3);
@@ -557,7 +572,7 @@ export class DailyWorkspace {
   else if(this.editor.text)info='Not submitted · Enter Send';
   else if(info==='Pasted draft · Not submitted')info='Ready';
   const prefix=this.primaryLine()+this.commitTranscript();
-  const preview=this.liveRows();
+  const preview=this.liveRows(columns);
   this.previewHeight=preview.length;
   const chips=this.selected.length?' '+this.chips().join(' '):'';
   const remaining=columns-3-physicalWidth(left+right);
@@ -565,7 +580,7 @@ export class DailyWorkspace {
   // Save and restore within this write. The terminal knows where the
   // rendered prefix ends even when it joins emoji differently than Intl.
   const line=this.supported()?'> '+left+'\x1b7'+right+status+'\x1b8':fitLine(info,columns-1)+'\r';
-  this.output.write(prefix+[...preview,line].join('\r\n')+'\x1b[?25h');
+  this.output.write(prefix+previewFrame(preview,columns)+line+'\x1b[?25h');
  }
  draw():void {
   this.clearRefresh();

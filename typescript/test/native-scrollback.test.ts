@@ -466,3 +466,60 @@ for(const mode of ['color','NO_COLOR','dumb'])test(`submitted prompt blocks rema
   }
  }
 });
+
+test('held text fits the live width and the entire removable area survives a resize',async t=>{
+ const terminal=new headless.Terminal({cols:100,rows:24,scrollback:500,allowProposedApi:true});
+ const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode(v:boolean){this.isRaw=v;}});
+ const output=Object.assign(new PassThrough(),{isTTY:true,columns:100,rows:24});
+ output.on('data',chunk=>terminal.write(chunk));
+ const presentation=createCompactPresentation();
+ const ui=new DailyWorkspace({input,output,presentation,session:{},model:'demo',provider:'demo',workspace:'/tmp'} as unknown as TuiOptions);
+ const flush=async()=>{
+  await new Promise<void>(done=>setImmediate(done));
+  await new Promise<void>(done=>terminal.write('',done));
+  assert.equal(terminal.buffer.active.type,'normal');
+  const b=terminal.buffer.normal;
+  return Array.from({length:b.length},(_,i)=>b.getLine(i)!.translateToString(true).trimEnd());
+ };
+ const resize=async(cols:number,rows:number)=>{
+  await flush();terminal.resize(cols,rows);output.columns=cols;output.rows=rows;output.emit('resize');
+  return flush();
+ };
+ const runId='fit';
+ const show=(type:string,fields:object={})=>presentation.observe({type,runId,turn:1,...fields} as never);
+ const delta=(text:string)=>presentation.progress!({runId,turn:1,text} as never);
+ terminal.write('prior shell line\r\n');
+ ui.start();t.after(()=>{ui.dispose();terminal.dispose();});
+ show('run.started',{task:'preserve this request'});
+ show('model.turn_started');
+ const prose='Still just digits this time. There is still no task or context for the answer.';
+ delta(prose);
+ assert.ok((await flush()).includes('│ '+prose));
+ await resize(40,12);
+ assert.ok((await resize(100,24)).includes('│ '+prose));
+ for(const columns of [100,40,80,120]){
+  await resize(columns,columns===40?12:24);
+  const exact='x'.repeat(columns-3);
+  delta('\n'+exact+'Y');
+  const lines=await flush();
+  assert.ok(lines.includes('│ '+exact));
+  assert.ok(lines.includes('│ Y'));
+ }
+ delta(('\n'+('temporary 界 é 👩‍💻 ').repeat(12)).repeat(20));
+ input.write('draft');
+ for(const [w,h] of [[100,24],[40,12],[100,24]] as const){
+  const lines=await resize(w,h);
+  assert.ok(lines.includes('› preserve this request'));
+  assert.equal(lines.filter(line=>line.includes('provisional')).length,1);
+  assert.ok(lines.some(line=>line.includes('temporary')));
+  assert.ok(lines.some(line=>line.startsWith('> draft')));
+ }
+ show('model.turn_settled',{text:'finished'});
+ presentation.settle({runId,status:'completed',finalText:'only final',toolCalls:0} as never);
+ const history=await flush();
+ assert.ok(history.includes('prior shell line'));
+ assert.ok(history.includes('› preserve this request'));
+ assert.equal(history.filter(line=>line==='│ only final').length,1);
+ assert.doesNotMatch(history.join('\n'),/provisional|temporary|xxxx|Still just/);
+ assert.equal(ui.editor.text,'draft');
+});
