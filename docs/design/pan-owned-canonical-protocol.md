@@ -56,7 +56,7 @@ The deterministic #31 Tools live only in test code at the accepted commit. WorkO
 
 ## Transitional Pi compatibility
 
-[`pi-compatibility.ts`](https://github.com/pym96/Pan-agent/blob/workorder/34-candidate/references/pi/src/pi-compatibility.ts) isolates temporary Pan↔Pi conversion used by the default Pi reference path and deterministic cross-Kernel tests. The #33 candidate removes it from explicit Native product composition, while `PiKernel` remains the unchanged default and sole Pi orchestration implementation.
+[`pi-compatibility.ts`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/references/pi/src/pi-compatibility.ts) isolates temporary Pan↔Pi conversion used by the default Pi reference path and deterministic cross-Kernel tests. The #33 candidate removes it from explicit Native product composition, while `PiKernel` remains the unchanged default and sole Pi orchestration implementation.
 
 ```text
 GeneralAgentSession

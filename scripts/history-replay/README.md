@@ -1,5 +1,24 @@
 # Fixed-version historical assertions
 
+## Archive before the root cleanup
+
+[Commit 3704e7e](https://github.com/pym96/Pan-agent/tree/3704e7e20627a82aecd6d6f6547ca1234c0eaa66) contains the Python harness, Pi reference, learning wiki, agent map, Claude pointer and glossary together. Use it for scripts importing `workspace_agent_harness`, its benchmark configurations, the top-level Python test modules that require that package, and the original governance checks. Historical evidence cites paths in the corresponding recorded revisions.
+
+From a full clone, choose an unused sibling directory. Run the following in the repository root with Python 3.11 or newer.
+
+```sh
+git worktree add --detach ../pan-history 3704e7e20627a82aecd6d6f6547ca1234c0eaa66
+(
+  cd ../pan-history || exit 1
+  python3 -m unittest discover -s tests -p test_package_identity.py &&
+  python3 -m unittest discover -s tests -p test_governance_docs.py
+)
+```
+
+Use `references/pi/README.md` in that checkout for its separate dependencies. Remove the checkout when done with `git worktree remove ../pan-history`. The [current regression](../runtime-ci/README.md) needs no archive or Git history.
+
+## Revision-specific assertions
+
 This optional entry reproduces three revision-specific checks removed from the
 [current regression](../runtime-ci/README.md). It does not establish current
 graph correctness, repeat a full historical acceptance, or calculate a benchmark.

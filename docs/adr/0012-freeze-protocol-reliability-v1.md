@@ -57,6 +57,6 @@ An independent Regulator must reject conformance unless:
 ## Detailed design
 
 - [`../design/protocol-reliability-v1.md`](../design/protocol-reliability-v1.md)
-- [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.json`](../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.json)
-- [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1-contexts.json`](../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1-contexts.json)
+- [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.json`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/benchmark_configs/protocol-reliability-v1.json)
+- [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1-contexts.json`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/benchmark_configs/protocol-reliability-v1-contexts.json)
 

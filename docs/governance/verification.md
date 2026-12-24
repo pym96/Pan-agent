@@ -10,7 +10,7 @@ This document is the canonical process contract for producing, checking, accepti
 
 **Regulator Agent** accepts or rejects the exact remote candidate SHA against predeclared Criteria. It must use a separate session/process and clean worktree, read primary Evidence independently, design or rerun negative tests outside the candidate commit, and avoid relying on the Working Agent's summary.
 
-**Learning Wiki Agent** answers an assigned learning question and maintains Wiki knowledge objects under `wiki/SCHEMA.md`. It cannot change implementation, governance decisions, project facts, or resume facts.
+**Learning Wiki Agent** answers an assigned learning question and maintains Wiki knowledge objects under the [archived wiki schema](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/wiki/SCHEMA.md). It cannot change implementation, governance decisions, project facts, or resume facts.
 
 Runtime generator/evaluator components are product roles and must not be called Working or Regulator Agents.
 
@@ -38,7 +38,7 @@ The human assigns one immutable `SessionRole` at session creation. A missing rol
 
 **Test** is a deterministic machine check. Unit, contract, integration, and negative tests describe different purposes; Test is one verification mechanism and is not the exclusive producer of Evidence.
 
-**Domain Evaluator** is defined in [`../../CONTEXT.md`](../../CONTEXT.md). It produces a domain-task verdict and supporting measurements; it is a verification mechanism, not the only other producer of Evidence.
+**Domain Evaluator** is defined in [the pinned glossary](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/CONTEXT.md). It produces a domain-task verdict and supporting measurements; it is a verification mechanism, not the only other producer of Evidence.
 
 **Criterion** is a pass condition stated before acceptance and applied without post-hoc weakening.
 
@@ -135,7 +135,7 @@ Human acceptance makes a decision authoritative. It does not prove that the repo
 
 ## Terminology-change control
 
-1. Product-domain terms live only in [`../../CONTEXT.md`](../../CONTEXT.md).
+1. Product-domain terms live only in [the pinned glossary](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/CONTEXT.md).
 2. A Working Agent may propose a definition and a decision record, but cannot accept its own semantic change.
 3. Product scope, role authority, Acceptance Gate, fact promotion, or external-Claim changes require human approval.
 4. A meaning-preserving clarification may be accepted by an independent Regulator without a new human ruling.
@@ -144,12 +144,12 @@ Human acceptance makes a decision authoritative. It does not prove that the repo
 
 ## Sources of truth
 
-- Product domain language: [`../../CONTEXT.md`](../../CONTEXT.md)
+- Product domain language: [the pinned glossary](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/CONTEXT.md)
 - Project facts: [`../evidence/verified-project-facts.md`](../evidence/verified-project-facts.md)
-- Learning path: [`../../wiki/index.md`](../../wiki/index.md) under [`../../wiki/SCHEMA.md`](../../wiki/SCHEMA.md)
+- Learning path: [archived wiki](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/wiki/index.md) under the [pinned schema](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/wiki/SCHEMA.md)
 - Architecture decisions: [`../adr/`](../adr/)
 - Governance decisions: [`decisions/`](decisions/)
-- Agent navigation and triggers: [`../../AGENTS.md`](../../AGENTS.md)
+- Agent navigation and triggers: [agent assignments](../agents/README.md)
 
 ## Optional host integrations
 

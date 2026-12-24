@@ -1,12 +1,8 @@
-# Agent Assignments
+# Agent assignments
 
-- [`current-assignment.md`](current-assignment.md) owns the active project lane, constraints, and non-goals; it does not grant a session-specific task.
-- [`issue-tracker.md`](issue-tracker.md) defines GitHub issues labelled `ready-for-agent` as Master-published WorkOrders.
+Start with the [issue tracker](issue-tracker.md). Only a GitHub issue marked `ready-for-agent` selects active work. The human assigns the session role. Missing or conflicting roles remain read-only under the [verification rules](../governance/verification.md).
 
-Agent navigation rules remain in the repository [`../../AGENTS.md`](../../AGENTS.md). Assignment text is a target, not implementation evidence.
-
-The [current assignment](current-assignment.md) routes #44; [streaming design](../design/native-streaming-tui.md) is candidate documentation, not a Verdict.
-
-[Current assignment](current-assignment.md) routes #43 to [explicit file input](../design/native-file-input.md); prior contracts remain historical inputs.
-
-The [current assignment](current-assignment.md) now routes #45 to [offline development tooling](../../devtools/overnight/README.md); prior route entries above are retained history.
+- [Assignment history](current-assignment.md) records earlier project lanes.
+- [Domain vocabulary](domain.md) and [decisions](../adr/README.md) explain project terms.
+- [Project facts](../evidence/verified-project-facts.md) record accepted claims.
+- [Fixed-version replay](../../scripts/history-replay/README.md) locates the retired agent files, wiki, Python harness and Pi reference.

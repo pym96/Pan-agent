@@ -1,5 +1,7 @@
 # WorkOrder #34 Product isolation | Builder candidate
 
+> Historical layout. For the Pi reference and related commands use the [pinned checkout](../../scripts/history-replay/README.md).
+
 Criteria-Version: `1.0`. Base: `55afc93deff70035810666f0efbf583357ad12fc`. This is candidate implementation and check navigation, not Verified Project Facts or an independent Verdict. Full candidate SHA, exact changed-file list, raw outputs and their hashes are bound in the GitHub #34 Handoff after commit/push.
 
 ## Product and Frozen Reference

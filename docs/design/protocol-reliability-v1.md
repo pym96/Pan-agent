@@ -10,7 +10,7 @@ The experiment replays provider input only. It neither executes an action nor ob
 
 ## Frozen context corpus
 
-The corpus lock is [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1-contexts.json`](../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1-contexts.json), with content hash `sha256:299b76046f34496af3ed47d5d059c0e656fb8334c4914d34cb5e630a511a3919`.
+The corpus lock is [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1-contexts.json`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/benchmark_configs/protocol-reliability-v1-contexts.json), with content hash `sha256:299b76046f34496af3ed47d5d059c0e656fb8334c4914d34cb5e630a511a3919`.
 
 The extractor reads all 30 retained `react-mvp-5` Trace files and reconstructs the exact provider-visible message history before every model call. For each successful call it advances the history using the recorded assistant action and `Observation from bash` message. For a terminal provider-contract failure, the final pre-call history is recoverable even though the old Adapter did not retain the invalid response itself.
 
@@ -24,7 +24,7 @@ Every context retains its source attempt IDs, Trace hashes, source call depths, 
 
 ## Transport and scheme matrix
 
-The executable config is [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.json`](../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.json), with content hash `sha256:7d2caf39b332179a160817f7201a4b09654998fab1e3ec5e3d3c1b42a1b6acf7`.
+The executable config is [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.json`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/benchmark_configs/protocol-reliability-v1.json), with content hash `sha256:7d2caf39b332179a160817f7201a4b09654998fab1e3ec5e3d3c1b42a1b6acf7`.
 
 | Scheme | Transport | Effective response |
 |---|---|---|

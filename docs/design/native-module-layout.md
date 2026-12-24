@@ -1,5 +1,7 @@
 # Native Module layout | WorkOrder #41
 
+> Historical layout. For the Pi reference and related commands use the [pinned checkout](../../scripts/history-replay/README.md).
+
 Status: Builder candidate, pending independent Regulator review. [Activation](https://github.com/pym96/Pan-agent/issues/41#issuecomment-5568906007) freezes Criteria-Version `1.0` (C-LAY-01…05), based on accepted #35 SHA `97fb7db1574a240b1a689733bc1b56791879c6d6`. The frozen issue body SHA-256 is `69081958d425e981f9396f55ae7106082a18de9599e6e579077cbbaa15bb88e2`. Implementation facts remain in the protected [fact register](../evidence/verified-project-facts.md).
 
 ## Locations and dependency direction

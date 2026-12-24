@@ -214,7 +214,7 @@ export function parseCliArgs(args: readonly string[]): CliConfiguration {
  if ((resource || command || task) && (!nativeSandbox || !resource || (task ? command !== undefined : !command))) throw Error("credential grant requires --native-sandbox --native-resource ID and an exact --grant-command or --grant-task");
  if (nativeOffline && nativeGrant) throw Error("--native-offline cannot grant a network service");
  if (kernel === undefined) throw new Error("kernel_selection_required: pass --kernel native");
-	if (kernel === "pi") throw new Error("kernel_not_in_product: see references/pi/README.md");
+	if (kernel === "pi") throw new Error("kernel_not_in_product: use --kernel native");
 	if (!isKernelSelector(kernel)) throw new Error(`Unsupported kernel: ${kernel}`);
 	if (!isDeepSeekModelId(modelId)) throw new Error(`Unsupported DeepSeek model: ${modelId}`);
 	if (thinkingLevel !== "low" && thinkingLevel !== "high" && thinkingLevel !== "max") {

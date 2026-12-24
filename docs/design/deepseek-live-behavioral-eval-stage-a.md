@@ -32,7 +32,7 @@ The implementation does not add a second loop. `BehavioralEvalCampaign` still en
 
 ## DeepSeek Translation and Gateway
 
-[`deepseek_live.py`](../../workspace_agent_harness/deepseek_live.py) freezes the following profile from the official [model/pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/), [thinking-mode guide](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/), and [tool-call guide](https://api-docs.deepseek.com/zh-cn/guides/tool_calls/), observed on 2026-08-28:
+[`deepseek_live.py`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/deepseek_live.py) freezes the following profile from the official [model/pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/), [thinking-mode guide](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/), and [tool-call guide](https://api-docs.deepseek.com/zh-cn/guides/tool_calls/), observed on 2026-08-28:
 
 - stable Chat Completions endpoint and requested model `deepseek-v4-flash`;
 - non-streaming requests with thinking enabled and `reasoning_effort=high`;
@@ -50,7 +50,7 @@ The decoder fails closed on non-JSON responses, incomplete/length termination, m
 
 ## Frozen campaign lock
 
-[`deepseek-live-behavioral-eval-v0.json`](../../workspace_agent_harness/benchmark_configs/deepseek-live-behavioral-eval-v0.json) has content identity:
+[`deepseek-live-behavioral-eval-v0.json`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/benchmark_configs/deepseek-live-behavioral-eval-v0.json) has content identity:
 
 ```text
 sha256:ea23dceaa9b8131a54399e7eda5f8cdd8bf968816e0d4efd2668884753dd52fa
@@ -73,7 +73,7 @@ The #9 task fixtures, protected oracles, tool definitions, and accepted historic
 
 ## Budget and stop control
 
-[`deepseek_live_campaign.py`](../../workspace_agent_harness/deepseek_live_campaign.py) owns one fail-closed `CampaignBudgetMeter`. Stage B cannot authorize a first model call until the official [balance endpoint](https://api-docs.deepseek.com/zh-cn/api/get-user-balance) returns one available CNY balance that is positive and no greater than `CNY 15.00`.
+[`deepseek_live_campaign.py`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/deepseek_live_campaign.py) owns one fail-closed `CampaignBudgetMeter`. Stage B cannot authorize a first model call until the official [balance endpoint](https://api-docs.deepseek.com/zh-cn/api/get-user-balance) returns one available CNY balance that is positive and no greater than `CNY 15.00`.
 
 The meter enforces:
 

@@ -1,4 +1,8 @@
-## Active #172 NMAC1.0 — native macOS sandbox
+# Assignment history
+
+Use the [issue tracker](issue-tracker.md) for active work. Read historical paths in their recorded commits or the [last complete tree](../../scripts/history-replay/README.md).
+
+## Historical #172 NMAC1.0 — native macOS sandbox
 
 [WorkOrder #172](https://github.com/pym96/Pan-agent/issues/172#issuecomment-6973674308) starts from accepted `664b8c6cb85d66d23256210064e9c05b07ecb05f`. Scope: opt-in native macOS shared workspace, bounded host file tools and actual OS-isolated offline Shell. [Design](../design/native-macos-sandbox.md) · [Builder evidence](../evidence/native172/README.md). Native Builder and independent Regulator use separate sessions; exact-SHA technical and concrete Human high-risk gates remain required. No release/model/server/GPU/Pi or fact-promotion authority. Remaining network/trust/fallback/orchestration slices #173–177 remain separate.
 

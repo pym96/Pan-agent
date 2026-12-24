@@ -17,47 +17,38 @@ VERIFICATION = (REPO_ROOT / "docs" / "governance" / "verification.md").read_text
 ISSUE_TRACKER = (REPO_ROOT / "docs" / "agents" / "issue-tracker.md").read_text(
     encoding="utf-8"
 )
-AGENT_MAP = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-GLOSSARY = (REPO_ROOT / "CONTEXT.md").read_text(encoding="utf-8")
+AGENT_MAP = (REPO_ROOT / "docs/agents/README.md").read_text(encoding="utf-8")
+MEMORY_ADR = (REPO_ROOT / "docs/adr/0015-three-lane-memory-contract.md").read_text(encoding="utf-8")
 
 
-class MemoryLaneGlossaryTest(unittest.TestCase):
-    """C-MEM-10: the three memory lanes keep ownership, mutability, and
-    non-equivalence anchors in the project glossary."""
+class MemoryLaneContractTest(unittest.TestCase):
+    """Current lane definitions. Replay the original glossary checks at the archive pin."""
 
     def _entry(self, name: str) -> str:
-        marker = f"**{name}**:"
-        self.assertIn(marker, GLOSSARY)
-        start = GLOSSARY.index(marker)
-        following = GLOSSARY.find("\n**", start + len(marker))
-        section = GLOSSARY.find("\n## ", start + len(marker))
-        end_candidates = [index for index in (following, section) if index != -1]
-        end = min(end_candidates) if end_candidates else len(GLOSSARY)
-        return GLOSSARY[start:end]
+        entries = [line for line in MEMORY_ADR.splitlines() if f"**{name}** (" in line]
+        self.assertEqual(len(entries), 1)
+        return entries[0]
 
     def test_run_archive_entry(self) -> None:
         entry = self._entry("Run Archive")
-        self.assertIn("session runtime", entry)  # ownership
-        self.assertIn("append-only", entry)  # mutability rule
-        self.assertIn("sealed", entry)
-        for non_equivalent in ("Retrospective Ledger", "Runbook"):
-            self.assertIn(f"{non_equivalent} synonym", entry)
+        self.assertIn("session appends", entry)
+        self.assertIn("append-only", entry)
+        self.assertIn("Settlement seals the archive", entry)
+        self.assertIn("no overwrite or delete", entry)
 
     def test_retrospective_ledger_entry(self) -> None:
         entry = self._entry("Retrospective Ledger")
-        self.assertIn("operator review process", entry)  # ownership
-        self.assertIn("append-only", entry)  # mutability rule
+        self.assertIn("post-run interpretation", entry)
+        self.assertIn("append-only", entry)
         self.assertIn("supersedes", entry)
-        for non_equivalent in ("Run Archive", "Runbook"):
-            self.assertIn(f"{non_equivalent} synonym", entry)
+        self.assertIn("rejected as trajectory input", entry)
 
     def test_runbook_entry(self) -> None:
         entry = self._entry("Runbook")
-        self.assertIn("Human operator", entry)  # ownership
-        self.assertIn("mutable", entry)  # mutability rule
+        self.assertIn("version-controlled edits", entry)
+        self.assertIn("mutable", entry)
         self.assertIn("revision", entry)
-        for non_equivalent in ("Run Archive synonym", "Retrospective Ledger synonym"):
-            self.assertIn(non_equivalent, entry)
+        self.assertIn("never mutates the Runbook implicitly", entry)
 
 
 class VerificationGovernanceCriteriaContractTest(unittest.TestCase):
@@ -166,7 +157,7 @@ class GovernanceDocumentsConsistencyTest(unittest.TestCase):
         self.assertIn("../agents/issue-tracker.md", VERIFICATION)
 
     def test_agent_map_remains_a_router(self) -> None:
-        # C-GOV-07: detailed contract prose must not move into AGENTS.md.
+        # C-GOV-07: detailed contract prose must stay out of the navigation page.
         for forbidden in (
             "Given / Observe / Pass iff / Fail when",
             "oracle type",

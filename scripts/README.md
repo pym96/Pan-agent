@@ -1,5 +1,7 @@
 # Reproducibility scripts
 
+Use [runtime CI](runtime-ci/README.md) for the current product. Commands below that use the Python harness, Pi reference or old work-order scope checks require [fixed-version replay](history-replay/README.md).
+
 - [Installed consumer walkthrough](consumer-readiness/README.md): explicit offline fixture, bounded loop/goal and inspect verification.
 
 These scripts prepare ignored local state and invoke pinned external tooling. They do not produce benchmark Claims or update the project fact register.

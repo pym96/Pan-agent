@@ -67,5 +67,5 @@ An independent Regulator must reject implementation conformance unless:
 
 - [`../design/react-to-swe-mvp.md`](../design/react-to-swe-mvp.md)
 - [`../evidence/react-mvp-docker-gold-gate-2026-08-20.md`](../evidence/react-mvp-docker-gold-gate-2026-08-20.md)
-- [`../../workspace_agent_harness/benchmark_configs/react-mvp-5-v1.json`](../../workspace_agent_harness/benchmark_configs/react-mvp-5-v1.json)
+- [`../../workspace_agent_harness/benchmark_configs/react-mvp-5-v1.json`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/benchmark_configs/react-mvp-5-v1.json)
 

@@ -67,6 +67,6 @@ An independent Regulator inspected the source and retained fixtures, added negat
 ## Detailed design
 
 - [`../design/translation-adapter.md`](../design/translation-adapter.md)
-- [`../../workspace_agent_harness/translation.py`](../../workspace_agent_harness/translation.py)
-- [`../../workspace_agent_harness/deepseek_translation.py`](../../workspace_agent_harness/deepseek_translation.py)
+- [`../../workspace_agent_harness/translation.py`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/translation.py)
+- [`../../workspace_agent_harness/deepseek_translation.py`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/deepseek_translation.py)
 - [`../../tests/test_translation_adapter.py`](../../tests/test_translation_adapter.py)

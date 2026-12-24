@@ -134,7 +134,7 @@ export class GeneralAgentSession {
 		this.authorization = new SessionAuthorization(options.authorization);
 		const selector = (options as { readonly kernel?: unknown }).kernel;
 		if (selector === undefined) throw new Error("kernel_selection_required: select kernel native explicitly");
-		if (selector === "pi") throw new Error("kernel_not_in_product: see references/pi/README.md");
+		if (selector === "pi") throw new Error("kernel_not_in_product: select kernel native explicitly");
 		if (selector !== "native" && !(selector !== null && typeof selector === "object"
 			&& ((selector as AgentKernel).kind === "pi" || (selector as AgentKernel).kind === "native")
 			&& typeof (selector as AgentKernel).runTask === "function"

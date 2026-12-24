@@ -1,5 +1,7 @@
 # Design
 
+Read Python and Pi paths, commands and release-era classifications in their [historical checkout](../../scripts/history-replay/README.md). The current product uses the [Native runtime](../../typescript/README.md).
+
 Design documents record contracts and trade-offs; they do not establish implementation facts.
 
 ## Authoritative product

@@ -10,7 +10,7 @@ This is a narrow sensitivity check, not a rerun of the full protocol experiment.
 
 ## Frozen source and selection
 
-The executable lock is [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.1-max-token-sensitivity.json`](../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.1-max-token-sensitivity.json), with content hash `sha256:1ee9454c34765b4c274eaee897d3884e71bad8dccaf2093fd8db41ef2de21850`.
+The executable lock is [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.1-max-token-sensitivity.json`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/benchmark_configs/protocol-reliability-v1.1-max-token-sensitivity.json), with content hash `sha256:1ee9454c34765b4c274eaee897d3884e71bad8dccaf2093fd8db41ef2de21850`.
 
 Before any provider call, the runner verifies the parent v1 config, context corpus, corrected summary, and raw-artifact manifest hashes. It then proves that the selected five ReAct contexts exactly cover all 21 parent Strict original responses that simultaneously:
 

@@ -16,7 +16,7 @@ Before a later Behavioral Eval interprets Agent behavior, the Harness needs one 
 
 ## Selected seam
 
-The provider-neutral Interface lives in [`../../workspace_agent_harness/translation.py`](../../workspace_agent_harness/translation.py):
+The provider-neutral Interface lives in [`../../workspace_agent_harness/translation.py`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/translation.py):
 
 ```text
 CanonicalConversation + ActionTool[]
@@ -33,7 +33,7 @@ AssistantToolCall | AssistantFinalMessage | attributable TranslationFailure
 next CanonicalConversation
 ```
 
-The DeepSeek implementation lives in [`../../workspace_agent_harness/deepseek_translation.py`](../../workspace_agent_harness/deepseek_translation.py). The deterministic four-cell enumeration lives in [`../../workspace_agent_harness/translation_diagnostics.py`](../../workspace_agent_harness/translation_diagnostics.py).
+The DeepSeek implementation lives in [`../../workspace_agent_harness/deepseek_translation.py`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/deepseek_translation.py). The deterministic four-cell enumeration lives in [`../../workspace_agent_harness/translation_diagnostics.py`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/translation_diagnostics.py).
 
 The Interface has two operations because the provider exchange is the true external dependency: encode the full typed history, then decode an exact retained response. An injected transport is the only second implementation needed by the current slice; the contract tests use fixture transport and make no network call. `AgentLoop`, an evaluator, Trace consumer, or future TUI consumes canonical values and failure codes; it does not parse `choices`, `tool_calls`, `function.arguments`, or provider roles.
 

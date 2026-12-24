@@ -6,7 +6,7 @@ Status: Human-authorized post-v1.1 extension, frozen after v1.1 completed and be
 
 > When the same five prior Strict/ReAct length-hit Contexts receive a 16,384-token output ceiling, do the malformed generations naturally close after 8K, or continue as runaway output toward the new ceiling?
 
-The executable lock is [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.2-max-token-16k-extension.json`](../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.2-max-token-16k-extension.json), with content hash `sha256:ec482621415d795e5ff26badbde7b0dbead1e524dd0f96543730784dc9f3074f`.
+The executable lock is [`../../workspace_agent_harness/benchmark_configs/protocol-reliability-v1.2-max-token-16k-extension.json`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/benchmark_configs/protocol-reliability-v1.2-max-token-16k-extension.json), with content hash `sha256:ec482621415d795e5ff26badbde7b0dbead1e524dd0f96543730784dc9f3074f`.
 
 ## Frozen lineage and matrix
 

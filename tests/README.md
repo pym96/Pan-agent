@@ -1,5 +1,16 @@
 # Tests
 
+## Current checks
+
+Run `python3 -m pytest` from the root for the standalone offline governance, summary and history-selection tests. The default paths in [pyproject.toml](../pyproject.toml) keep old Python imports and scripts with setup side effects out of discovery. Invoke other suites by path with their own prerequisites.
+
+- [Runtime CI](../scripts/runtime-ci/README.md) builds the package and runs the full source and installed CLI gate. The [installed tests](execution150/README.md) require the package fixture. The Docker gate has separate authorization.
+- The [web deployment](../apps/evidence-web/deploy/README.md), [benchmark environment](../scripts/benchmark-env/README.md), [benchmark subset](../scripts/benchmark-subset/README.md) and [Harbor](../scripts/harbor/README.md) checks retain their own entry points.
+
+## Historical tests
+
+Use the [pinned checkout](../scripts/history-replay/README.md) for the original tests described below, including the Python runtime suites and original glossary assertions.
+
 WorkOrder #24's authoritative TypeScript cutover checks live in [`../typescript/test/conformance.test.ts`](../typescript/test/conformance.test.ts) and [`../typescript/test/cutover-contract.test.ts`](../typescript/test/cutover-contract.test.ts). The first maps implementation-neutral JSON fixtures through the public `GeneralAgentSession`; the second anchors the default route, lane classifications, supersession ADR, and absence of a cross-language product dependency. Run both with `npm --prefix typescript run conformance`.
 
 The active TypeScript/Pi tracer bullet has its separate deterministic suites at [`../typescript/test/general-agent.test.ts`](../typescript/test/general-agent.test.ts) (session/tools/TUI seam) and [`../typescript/test/memory-lanes.test.ts`](../typescript/test/memory-lanes.test.ts) (WorkOrder #25: archive-first durability, interrupted recovery prefixes, sealed immutability across four states, tamper detection, zero-effect list/inspect/replay, credential-canary and restricted-reasoning exclusion, ledger reference/supersession, Runbook revision binding, CLI memory-root validation). Run `npm --prefix typescript run check` from the repository root. It uses Pi's Faux Provider and the same `GeneralAgentSession`/tool seams as the real DeepSeek Adapter, with zero network, credential, balance, or paid-model calls.

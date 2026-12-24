@@ -14,7 +14,7 @@ The accepted General Runtime remains the product-level seam. Phase 0 deliberatel
 
 ## Frozen experiment
 
-The executable lock is [`../../workspace_agent_harness/benchmark_configs/react-mvp-5-v1.json`](../../workspace_agent_harness/benchmark_configs/react-mvp-5-v1.json). Its own canonical content hash detects accidental drift.
+The executable lock is [`../../workspace_agent_harness/benchmark_configs/react-mvp-5-v1.json`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/benchmark_configs/react-mvp-5-v1.json). Its own canonical content hash detects accidental drift.
 
 - Suite: `react-mvp-5`.
 - Source: `SWE-bench/SWE-bench_Lite` at revision `b0dde1093fe417d83b7184254edf8199c1f0dff5`, `dev` split; the runner receives the revision's local parquet with SHA-256 `b90bcbfaca1b5f65155500124a977876c264a4003ab384aca4dfc39a54bef89f`.

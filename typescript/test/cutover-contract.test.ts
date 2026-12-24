@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { access, readFile } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
@@ -130,16 +130,15 @@ test("C-CUT-03 and C-CUT-05 conformance artifacts are language-neutral and the T
 });
 
 test("C-CUT-09 cutover documentation has no broken local links", async () => {
-	const referenceRoot = join(ROOT, "workspace_agent_harness");
-	const referencePackagePresent = await access(referenceRoot).then(
-		() => true,
-		() => false,
-	);
 	const documents = [
 		"README.md",
 		"docs/adr/README.md",
 		"docs/adr/0016-authoritative-typescript-product-path.md",
+		"docs/agents/README.md",
 		"docs/agents/current-assignment.md",
+		"docs/agents/domain.md",
+		"docs/governance/verification.md",
+		"scripts/history-replay/README.md",
 		"docs/design/README.md",
 		"docs/design/pan-faux-and-trusted-local-tools.md",
 		"docs/design/pan-owned-canonical-protocol.md",
@@ -159,13 +158,6 @@ test("C-CUT-09 cutover documentation has no broken local links", async () => {
 			const path = target.split("#", 1)[0] ?? "";
 			assert.notEqual(path, "", `${document} has an empty local path`);
 			const resolvedTarget = resolve(dirname(join(ROOT, document)), path);
-			if (
-				!referencePackagePresent &&
-				(resolvedTarget === referenceRoot ||
-					resolvedTarget.startsWith(`${referenceRoot}${sep}`))
-			) {
-				continue;
-			}
 			await assert.doesNotReject(
 				access(resolvedTarget),
 				`${document} has broken local link: ${target}`,

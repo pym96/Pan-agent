@@ -31,7 +31,7 @@ Every original Run crosses the same `AgentLoop.run(...)`, `ModelGateway.exchange
 
 ## Frozen manifest and preflight
 
-The shipped lock is [`agent-loop-behavioral-eval-v0.json`](../../workspace_agent_harness/benchmark_configs/agent-loop-behavioral-eval-v0.json), with suite identity:
+The shipped lock is [`agent-loop-behavioral-eval-v0.json`](https://github.com/pym96/Pan-agent/blob/3704e7e20627a82aecd6d6f6547ca1234c0eaa66/workspace_agent_harness/benchmark_configs/agent-loop-behavioral-eval-v0.json), with suite identity:
 
 ```text
 sha256:026543baf0a1d48d640b695ee21c7aaab5713e75cef437024a48fb0e66f180f8
