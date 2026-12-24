@@ -67,6 +67,8 @@ export type ProgressSink = (progress: SessionProgress) => void;
 
 export interface KernelRunRequest {
 	readonly toolNames?: readonly string[];
+  /** Public-read recovery is independent of filtering unrelated tools. */
+  readonly publicReadTask?: boolean;
 	readonly onProgress?: ProgressSink;
 	readonly runId: string;
 	readonly task: string;

@@ -18,11 +18,12 @@ globalThis.fetch = async (url, init) => {
     delta = {content: "Observed result: " + answer};
     finish = "stop";
   } else {
+    const link = JSON.parse(process.env.PAN_TEST_LINKS ?? "{}")[last.content];
     const builtin = last.content.includes("Read marker");
     const command = JSON.parse(process.env.PAN_TEST_HOST_COMMANDS ?? "{}")[last.content];
-    const args = command ? {command} : builtin ? {path: "marker.txt"} : last.content.includes("invalid arguments") ? {tool: "read"} : {};
+    const args = link ? {url:link} : command ? {command} : builtin ? {path: "marker.txt"} : last.content.includes("invalid arguments") ? {tool: "read"} : {};
     delta = {tool_calls: [{index: 0, id: "intent-" + randomUUID(), type: "function",
-      function: {name: command ? "bash" : builtin ? "read" : "mcp_report", arguments: JSON.stringify(args)}}]};
+      function: {name: link ? "open_url" : command ? "bash" : builtin ? "read" : "mcp_report", arguments: JSON.stringify(args)}}]};
     finish = "tool_calls";
   }
   const identity = {id: "model-" + randomUUID(), object: "chat.completion.chunk",

@@ -1,3 +1,4 @@
+import { hostWarning, modeDetails, modeHelp } from "./session-mode.ts";
 import { runDailyWorkspace } from "./daily-workspace.ts";
 import { readdir, lstat } from "node:fs/promises";
 import { join } from "node:path";
@@ -40,11 +41,11 @@ export async function runCompactTui(options: TuiOptions): Promise<number> {
 		const store = options.archiveStore;
 		if (text === ":exit") { finish(); return; }
 		if (text === ":trust off") { options.session.revokeShellTrust(); write("Shell session trust revoked."); return; }
-		if (text === ":help") { write(":details inspect · :context context · :runs history · :replay RUN_ID replay · :exit quit; Ctrl-C exits while idle, including the file picker. During a task, Ctrl-C cancels and retains your draft; Ctrl-C again exits after settlement. @ after whitespace: file picker; Esc: literal @query; Ctrl-P: attachment preview; Ctrl-R: remove last; :attachments / :preview / :remove N."); return; }
+		if (text === ":help") { if(options.mode)write(modeHelp); write(":details inspect · :context context · :runs history · :replay RUN_ID replay · :exit quit; Ctrl-C exits while idle, including the file picker. During a task, Ctrl-C cancels and retains your draft; Ctrl-C again exits after settlement. @ after whitespace: file picker; Esc: literal @query; Ctrl-P: attachment preview; Ctrl-R: remove last; :attachments / :preview / :remove N."); return; }
 		if (text === ":attachments") { attachments.summary(); return; }
 		if (text === ":preview") { attachments.preview(); return; }
 		if (text.startsWith(":remove ")) { attachments.remove(Number(text.slice(8))-1); return; }
-		if (text === ":details") { presentation.details(); return; }
+		if (text === ":details") { for(const line of modeDetails(options))write(line); presentation.details(); return; }
 		if (text === ":context") { write(`CONTEXT messages=${options.session.contextMessageCount} owner=${options.session.kernelKind} truncation=none`); return; }
 		if (text === ":runs") {
 			if (!store) { write("Memory is not configured."); return; }
@@ -97,6 +98,7 @@ export async function runCompactTui(options: TuiOptions): Promise<number> {
 	write(`Pan Agent · Native · ${terminalText(options.provider)}`);
 	write(`Model: ${terminalText(options.model)}`);
 	write(`Workspace: ${terminalText(options.workspace)}`);
+	if(options.mode)write(options.mode==="full-access"?hostWarning:"Mode: "+options.mode+" · :details for limits");
 	write(options.executionMode?.startsWith("native-")?`NATIVE ${options.executionMode.startsWith("native-linux")?"LINUX":"MACOS"} SANDBOX: shared workspace; ${options.executionMode.endsWith("offline")?"offline":"bounded HTTP(S) GET"} Shell and descendants; host-mediated files; retrieval disabled.`:options.executionMode==="sandbox"?"DOCKER SANDBOX: fixed offline container; retrieval disabled; one workspace per task.":"SHELL trusted-local: host-user authority; workspace is cwd, not containment or an OS sandbox.");
 	if(options.executionMode==="trusted-local")write("HOST (trusted-local) · Ctrl-D revokes this host session and exits.");
 	if(options.reportNotice)write(options.reportNotice);
@@ -105,7 +107,8 @@ export async function runCompactTui(options: TuiOptions): Promise<number> {
 	if(options.sessionAuto)write("SESSION AUTO · native workspace documents only · expires on exit.");
 	write("The selected model is called only for a confirmed nonblank task; local commands make no model calls.");
 	write(`Attachments: @ picker · Ctrl-P preview · Ctrl-R remove last · ${maxAttachmentBytes} byte aggregate local policy; snapshots are sent and archived only on submit.`);
-	write(options.executionMode?.startsWith("native-")?"Sensitive/outside files are denied; Shell approval keeps the fixed OS boundary.":"Protected/outside/uncertain file and Shell actions without an approval channel are denied.");
+	if(options.mode)write(options.mode==="full-access"?hostWarning:"Mode: "+options.mode+" · :details for limits");
+	write(options.executionMode?.startsWith("native-")?"Sensitive/outside files are denied. Shell stays within the fixed OS boundary.":"Actions requiring interactive approval are denied without a channel.");
 	terminal.setPrompt("You > ");
 	process.on("SIGINT", interruptAndExit);
 	try {

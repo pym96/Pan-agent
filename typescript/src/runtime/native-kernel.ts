@@ -162,11 +162,11 @@ export class NativeKernel implements AgentKernel {
             providerFormat: this.adapter.checkpoint!.format, providerState: await this.adapter.checkpoint!.exportState(),
             messages: structuredClone(this.messages), ...counts(), usage: structuredClone(usage), next,
         });
-        const recovery = request.toolNames?.includes("web_fetch") ? taskRecovery(controller.signal) : undefined;
+        const recovery = (request.publicReadTask ?? request.toolNames?.includes("web_fetch")) ? taskRecovery(controller.signal) : undefined;
         let blocked = false, progress = false, waitingForProgress = false;
         const settle = async (call: ToolCall, reused?: ToolResultMessage) => {
             if (!reused) {
-                await request.onObservation({type:"tool.started",runId:request.runId,toolCallId:call.id,toolName:call.name,arguments:call.name === "web_fetch" ? {url:"[see settled source]"} : call.arguments});
+                await request.onObservation({type:"tool.started",runId:request.runId,toolCallId:call.id,toolName:call.name,arguments:call.name === "open_url" ? {url:"[private destination]"} : call.name === "web_fetch" ? {url:"[see settled source]"} : call.arguments});
                 if (controller.signal.aborted) throw new Error("operator_cancelled");
             }
             await admission.check();

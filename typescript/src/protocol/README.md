@@ -17,6 +17,7 @@ This Module has no dependency on concrete implementations.
 | read | UTF-8 byte count agrees with the returned text, no mutations recorded | none |
 | write, edit | Bytes, write receipt and requested edit count where applicable | committed |
 | bash | Exit 0 with matching command, streams and exact rendered settlement, or the approved fallback pwd result | unknown |
+| open_url | Host launcher accepted the request. Browser delivery and rendering are unverified. | unknown |
 | web_fetch, page_reference | Document source, text and pagination, or a prior page notice | none |
 | content | Legacy typed content blocks, optional custom `validateOutput(result, args)` | unknown |
 

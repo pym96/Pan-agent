@@ -8,6 +8,9 @@ import type { GeneralAgentSession, SessionObservation, TaskRunResult } from "../
 
 export interface TuiOptions {
  readonly skillPolicy?: import("../input/skill-sources.ts").SkillPolicy;
+ readonly mode?:import("../runtime/authorization.ts").SessionMode;
+ readonly deniedTools?:readonly string[];
+ readonly commandDenyCount?:number;
  readonly reportNotice?:string;
  readonly sessionAuto?:boolean;
  readonly sessionNpmTest?:boolean;

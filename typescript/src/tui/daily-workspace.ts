@@ -1,3 +1,4 @@
+import { hostWarning, modeDetails, modeHelp } from './session-mode.ts';
 import { homedir } from 'node:os';
 import { SkillReview } from './skill-review.ts';
 import { skillRequests } from '../runtime/repository-overview.ts';
@@ -182,8 +183,12 @@ export class DailyWorkspace {
  private requestApproval(request:ApprovalRequest,signal:AbortSignal):Promise<ApprovalDecision>{
   if(this.closing||this.phase==='cancelling'||signal.aborted)return Promise.resolve({requestId:request.requestId,decision:'deny'});
   this.copyReceipt=undefined;const previous=this.overlay,focus=this.focus;
-  const choices:ApprovalChoice[]=request.tool==='bash'&&request.reason!=='sandbox_fixed_container'&&request.reason!=='host_fallback_operation'?['deny','allow-once','trust-shell']:['deny','allow-once'];
-  this.overlay={title:'Approval required',lines:['Choices: Deny / Allow once',...(request.tool==='bash'&&request.reason!=='sandbox_fixed_container'&&request.reason!=='host_fallback_operation'?['Or: Trust shell for this session']:[]),`Tool: ${terminalText(request.tool)}`,`Workspace: ${terminalText(request.workspace)}`,`Reason: ${request.reason}`,'Operation / target (scroll to inspect all):',terminalText(request.target),...request.metadata,`Request: ${request.requestId}`,...(request.tool==='bash'&&request.reason==='shell_host_authority'?['Shell has host-user file/process/network authority, including protected and outside-workspace resources. Session trust applies ONLY to Shell; :trust off revokes it.']:[]),'End of operation details'],offset:0,focus};
+  const choices:ApprovalChoice[]=this.options.mode!=='strict'&&request.tool==='bash'&&request.reason!=='sandbox_fixed_container'&&request.reason!=='host_fallback_operation'?['deny','allow-once','trust-shell']:['deny','allow-once'];
+  this.overlay={title:'Approval required',lines:['Choices: Deny / Allow once',...(choices.includes('trust-shell')?['Or: Trust shell for this session']:[]),`Tool: ${terminalText(request.tool)}`,`Workspace: ${terminalText(request.workspace)}`,`Reason: ${request.reason}`,'Operation / target (scroll to inspect all):',terminalText(request.target),...request.metadata,`Request: ${request.requestId}`,...(request.tool==='bash'&&request.reason==='shell_host_authority'?['Shell has host-user file/process/network authority, including protected and outside-workspace resources. Session trust applies ONLY to Shell; :trust off revokes it.']:[]),'End of operation details'],offset:0,focus};
+  if(request.tool==='open_url'||request.tool==='web_fetch'){
+   this.overlay={title:request.tool==='open_url'?'open_url · Host browser outside sandbox':'web_fetch · Public HTTP(S) GET',
+    lines:[terminalText(request.target),...request.metadata],offset:0,focus};
+  }
   return new Promise(resolve=>{
    let settled=false;
    const settle=(decision:ApprovalChoice)=>{if(settled)return;settled=true;signal.removeEventListener('abort',abort);this.approval=undefined;this.overlay=previous;this.focus=focus;this.barrier=true;resolve({requestId:request.requestId,decision});this.draw();};
@@ -192,7 +197,13 @@ export class DailyWorkspace {
  }
  start():void {this.input.setRawMode(true);this.output.write('\x1b[?2004h\x1b[?25h\r'+this.header()+'\r\n'+this.intro().join('\r\n')+'\r\n');this.input.on('data',this.data);this.input.on('end',this.end);this.output.on('resize',this.resize);this.input.resume();this.draw();}
  dispose():void {this.clearRefresh();this.phase='closed';this.closeSkills();this.picker?.abort.abort();this.input.off('data',this.data);this.input.off('end',this.end);this.output.off('resize',this.resize);this.input.setRawMode(this.raw);this.input.pause();this.output.write(this.primaryLine()+this.commitTranscript()+'\x1b[0m\x1b[?2004l\x1b[?25h');if(this.lastCopyFile)this.output.write(`Last copied text file: ${terminalText(this.lastCopyFile)}\n`);this.output.write(`Pan closed · Run ${terminalText(this.runId)} · Archives ${terminalText(this.options.archiveStore?.root??'not configured')}\n`);}
- private readonly resize=()=>this.draw();
+ private readonly resize=()=>{
+  if(this.approval&&this.overlay){
+   this.approval.choice=0;
+   this.overlay.offset=0;
+  }
+  this.draw();
+ };
  exitCode = 0;
  readonly interruptAndExit = () => {
   this.exitCode = 130;
@@ -246,7 +257,7 @@ export class DailyWorkspace {
  }
  private preview():void {const item=this.selected[this.chip]??this.selected.at(-1);if(!item){this.notice='No attachments selected';this.draw();return;}this.overlay={title:'Snapshot preview · Not submitted',lines:[terminalText(item.path),`${item.bytes} bytes`,`SHA-256 ${item.sha256}`,'Send includes this snapshot as user data and stores it in the Run Archive.',...item.text.split('\n').map(s=>'│ '+terminalText(s))],copyLines:()=>[item.path,`${item.bytes} bytes`,'SHA-256 '+item.sha256,item.text],offset:0,focus:this.focus};this.draw();}
  private remove():void {this.selected.splice(this.chip,1);this.chip=Math.min(this.chip,Math.max(0,this.selected.length-1));if(!this.selected.length)this.focus='composer';this.notice='Not submitted · attachment removed';this.draw();}
- private intro():string[] {return ['Write a task. Ctrl-Y copies output; :help lists commands. Ctrl-K searches skill names. @ opens files; Tab attaches; Enter sends.','Provider: '+terminalText(this.options.provider),'Workspace: '+terminalText(this.options.workspace),this.options.executionMode?.startsWith('native-')?`NATIVE ${this.options.executionMode.startsWith('native-linux')?'LINUX':'MACOS'} SANDBOX · shared workspace · ${this.options.executionMode.endsWith('offline')?'offline':'bounded HTTP(S) GET'} · retrieval disabled`:this.options.executionMode==='sandbox'?'DOCKER SANDBOX · offline container · retrieval disabled':'Host-user tools; Ctrl-D revokes this host session and exits.',this.options.executionMode?.startsWith('native-')?'Each task verifies its backend before the model runs. Sensitive/outside files are denied.':'Protected/outside/uncertain files and Shell ask before execution.',...(this.options.reportNotice?[this.options.reportNotice]:[])];}
+ private intro():string[] {return ['Write a task. Ctrl-Y copies output; :help lists commands. Ctrl-K searches skill names. @ opens files; Tab attaches; Enter sends.','Provider: '+terminalText(this.options.provider),'Workspace: '+terminalText(this.options.workspace),this.options.executionMode?.startsWith('native-')?`NATIVE ${this.options.executionMode.startsWith('native-linux')?'LINUX':'MACOS'} SANDBOX · shared workspace · ${this.options.executionMode.endsWith('offline')?'offline':'bounded HTTP(S) GET'} · retrieval disabled`:this.options.executionMode==='sandbox'?'DOCKER SANDBOX · offline container · retrieval disabled':'Host-user tools; Ctrl-D revokes this host session and exits.',this.options.executionMode?.startsWith('native-')?'Each task verifies its backend before the model runs. Sensitive/outside files are denied.':this.options.mode==='full-access'?hostWarning:'Protected/outside/uncertain files and Shell ask before execution.',...(this.options.reportNotice?[this.options.reportNotice]:[])];}
  private copyView():void {
   let lines:string[];
   if(this.overlay){
@@ -294,6 +305,15 @@ export class DailyWorkspace {
   if(key.ctrl&&key.name==='y'){this.copyView();return;}
   if(this.approval){const p=this.approval;
    if(key.ctrl&&key.name==='g'){p.settle('deny');return;}
+   if(!this.supported())return;
+   const link=this.linkPage();
+   if(link&&link.pages>1){
+    if(key.name==='pagedown'||key.name==='pageup'){
+     this.overlay!.offset=Math.max(0,Math.min(link.pages-1,link.page+(key.name==='pagedown'?1:-1)));
+     p.choice=0;this.draw();return;
+    }
+    if(link.page<link.pages-1&&(key.name==='right'||key.name==='down'))return;
+   }
    if(enter){p.settle(p.choices[p.choice]!);return;}
    if(key.name==='up'||key.name==='left')p.choice=Math.max(0,p.choice-1);
    else if(key.name==='down'||key.name==='right')p.choice=Math.min(p.choices.length-1,p.choice+1);
@@ -382,9 +402,9 @@ export class DailyWorkspace {
     const choice=text.slice(10);
     view.lines.push(this.options.fallback?.choose(choice)??'Fallback unavailable for this execution mode.');
    }
-   else if(text===':trust off'){this.options.session.revokeShellTrust();view.lines.push('Shell session trust revoked. Next command requires Allow once.');}
-   else if(text===':details'){const lines:string[]=[];view.copyLines=()=>lines;this.options.presentation!.details(line=>lines.push(line));if(focus==='transcript'){const tool=this.entries.filter(e=>e.role==='Tool')[this.toolCursor];if(tool)view.offset=Math.max(0,view.lines.findIndex(line=>line.includes(tool.text)));}}
-   else if(text===':help')view.lines.push('In native public mode, ask a question about a public document. The model can call web_fetch to read it.','Public GitHub overview: /repo https://github.com/OWNER/REPO (read-only).','After native setup is unavailable: :fallback cancel / once / task; select a scope and submit a new task. Each host action needs approval.','Enter sends an idle nonblank draft; busy Enter never queues.','Alt-Enter: newline. Ctrl-V: safe paste/edit mode; Ctrl-G exits it.','@ file picker; arrows choose; Tab attaches; Enter only hints; Ctrl-P preview; Ctrl-R remove.','Ctrl-K or :skills searches local skill names. In a skill comparison Enter opens snapshot review, Tab selects, Ctrl-N skips, Ctrl-G cancels. Send shares selected text with the model and archive.','Drag to select text. Ctrl-Y copies the full transcript or current view (including retained tool output). :copy also works from the composer.','Use the terminal scrollbar or wheel to read earlier conversation. Up/Down: prompt history at draft edges.','Compatibility: raw Esc reserves a frame prefix, never Back. Ctrl-G backs out; pending tails drain before raw typing resumes. Paste enters literal data.','Ctrl-C exits while idle, including pickers and views. During a task Ctrl-C cancels, then Ctrl-C exits. Ctrl-D exits even with pending input; :exit quits. :details / :runs / :replay ID are view only.');
+   else if(text===':trust off'){this.options.session.revokeShellTrust();view.lines.push(this.options.mode==='auto'||this.options.mode==='full-access'?'Launch mode unchanged. Exit to revoke automatic Shell access.':'Shell session trust revoked. Next command requires Allow once.');}
+   else if(text===':details'){const lines=modeDetails(this.options);view.lines.push(...lines);view.copyLines=()=>lines;this.options.presentation!.details(line=>lines.push(line));if(focus==='transcript'){const tool=this.entries.filter(e=>e.role==='Tool')[this.toolCursor];if(tool)view.offset=Math.max(0,view.lines.findIndex(line=>line.includes(tool.text)));}}
+   else if(text===':help')view.lines.push(...(this.options.mode?[modeHelp]:[]),'In native public mode, ask a question about a public document. The model can call web_fetch to read it.','Public GitHub overview: /repo https://github.com/OWNER/REPO (read-only).',...(this.options.mode==='adaptive'?['After native setup is unavailable: :fallback cancel / once / task; select a scope and submit a new task. Each host action needs approval.']:[]),'Enter sends an idle nonblank draft; busy Enter never queues.','Alt-Enter: newline. Ctrl-V: safe paste/edit mode; Ctrl-G exits it.','@ file picker; arrows choose; Tab attaches; Enter only hints; Ctrl-P preview; Ctrl-R remove.','Ctrl-K or :skills searches local skill names. In a skill comparison Enter opens snapshot review, Tab selects, Ctrl-N skips, Ctrl-G cancels. Send shares selected text with the model and archive.','Drag to select text. Ctrl-Y copies the full transcript or current view (including retained tool output). :copy also works from the composer.','Use the terminal scrollbar or wheel to read earlier conversation. Up/Down: prompt history at draft edges.','Compatibility: raw Esc reserves a frame prefix, never Back. Ctrl-G backs out; pending tails drain before raw typing resumes. Paste enters literal data.','Ctrl-C exits while idle, including pickers and views. During a task Ctrl-C cancels, then Ctrl-C exits. Ctrl-D exits even with pending input; :exit quits. :details / :runs / :replay ID are view only.');
    else if(text===':context')view.lines.push(`Context messages ${this.options.session.contextMessageCount}`);
    else if(text===':runs'){
     const store=this.options.archiveStore;
@@ -489,9 +509,9 @@ export class DailyWorkspace {
   return restore+'\r'+up+'\x1b[J';
  }
  private header():string {
-  const host=this.options.executionMode==='trusted-local'?' · HOST (trusted-local)':'';
+  const host=this.options.mode==='full-access'?' · FULL ACCESS · HOST':this.options.executionMode==='trusted-local'?' · HOST (trusted-local)':'';
   const mode=this.options.fallback?.status||(this.options.executionMode?.startsWith('native-')?(this.options.executionMode.endsWith('offline')?'Native offline':'Native GET'):'');
-  return ['Pan · Compat'+host,this.options.sessionTaskLabel,this.options.sessionNpmTest?'NPM TEST':'',this.options.sessionAuto?'SESSION AUTO':'',mode,terminalText(this.options.model)].filter(Boolean).join(' · ');
+  return ['Pan · Compat'+host,this.options.mode==='full-access'?'':this.options.mode,this.options.sessionTaskLabel,this.options.sessionNpmTest?'NPM TEST':'',this.options.sessionAuto?'SESSION AUTO':'',mode,terminalText(this.options.model)].filter(Boolean).join(' · ');
  }
  private assistantRows(source:string,columns:number):string[] {
   return markdownRows(source,columns).map(row=>'│ '+paintMarkdown(row.cells,columns,this.color).text);
@@ -576,11 +596,20 @@ export class DailyWorkspace {
   this.previewHeight=preview.length;
   const chips=this.selected.length?' '+this.chips().join(' '):'';
   const remaining=columns-3-physicalWidth(left+right);
-  const status=fitLine(state+info+chips,remaining).replace(/ · *$/,'');
+  const status=fitLine((this.options.mode==='full-access'?' HOST · ':'')+state+info+chips,remaining).replace(/ · *$/,'');
   // Save and restore within this write. The terminal knows where the
   // rendered prefix ends even when it joins emoji differently than Intl.
   const line=this.supported()?'> '+left+'\x1b7'+right+status+'\x1b8':fitLine(info,columns-1)+'\r';
   this.output.write(prefix+previewFrame(preview,columns)+line+'\x1b[?25h');
+ }
+ // The entire canonical destination must be displayed before Allow can be selected.
+ // Page by terminal height, resetting to denial and the first page on any resize.
+ private linkPage(){
+  if(!this.overlay||!this.approval||!['open_url','web_fetch'].includes(this.approval.request.tool))return;
+  const w=Math.max(1,(this.output.columns??80)-2), h=Math.max(1,(this.output.rows??24)-5);
+  const lines=this.overlay.lines.flatMap(line=>wrap(line,w));
+  const page=this.overlay.offset;
+  return {page,pages:Math.ceil(lines.length/h),lines:lines.slice(page*h,(page+1)*h)};
  }
  draw():void {
   this.clearRefresh();
@@ -597,7 +626,15 @@ export class DailyWorkspace {
   const composer=Math.min(view.lines.length,Math.max(1,Math.floor(h/3)));
   const rows:FrameRow[]=[];
   let cursor={row:0,col:0};
+  const link=this.copyReceipt?undefined:this.linkPage();
   if(!this.supported())rows.push({text:'Pan · Resize terminal (min 40 x 12)'});
+  else if(link){
+   rows.push({text:'Approval required · '+(this.options.mode??'')},{text:this.overlay!.title},
+    ...link.lines.map(text=>({text:'│ '+text})),
+    {text:'Page '+(link.page+1)+'/'+link.pages+(link.pages>1?' · PgUp/Dn to review':'')},
+    {text:link.page<link.pages-1?'Deny · Review all pages to allow':this.approval!.choice?'Selected: Allow once':'Selected: Deny'},
+    {text:'Arrows choose · Enter OK · Ctrl-G Deny'});
+  }
   else if(this.skillReview){
    for(const text of this.skillReview.lines(w,h))rows.push({text});
   }

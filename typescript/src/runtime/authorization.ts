@@ -1,3 +1,4 @@
+import { nativeProtectedComponent } from "./native-paths.ts";
 import { toolFailure } from "../protocol/tool-outcome.ts";
 import { parsePanPermissions, matchingDenyRule, sessionTaskCommands, type SessionTask, type PanPermissions } from '../config/permissions.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -16,7 +17,8 @@ export interface ApprovalRequest {
 }
 export interface ApprovalDecision { readonly requestId:string; readonly decision:ApprovalChoice }
 export type ApprovalChannel = (request:ApprovalRequest, signal:AbortSignal)=>Promise<ApprovalDecision>;
-export interface AuthorizationOptions { readonly permissions?:PanPermissions; readonly protectedPaths?:readonly string[]; readonly approval?:ApprovalChannel; readonly sessionAuto?:boolean; readonly verifyNpmWorkspace?:(workspace:string)=>boolean; readonly sessionTasks?:readonly SessionTask[] }
+export type SessionMode = "strict" | "adaptive" | "auto" | "full-access";
+export interface AuthorizationOptions { readonly mode?:SessionMode; readonly workspace?:string; readonly permissions?:PanPermissions; readonly protectedPaths?:readonly string[]; readonly approval?:ApprovalChannel; readonly sessionAuto?:boolean; readonly verifyNpmWorkspace?:(workspace:string)=>boolean; readonly sessionTasks?:readonly SessionTask[] }
 export const digest=(value:string):string=>createHash('sha256').update(value).digest('hex');
 export function validateProtectedPaths(value:unknown):asserts value is readonly string[] {
  if(!Array.isArray(value)||value.some(p=>typeof p!=='string'||!p.trim()||p.includes('\0')))throw Error('settings_invalid: protectedPaths');
@@ -113,6 +115,11 @@ const context=new AsyncLocalStorage<InvocationContext>();
 export class AuthorizationFailure extends Error { readonly code:string;constructor(code:string){super(code);this.code=code;} }
 export class SessionAuthorization {
  readonly sessionId=randomUUID(); readonly protectedPaths:readonly string[];
+ readonly mode?:SessionMode;
+ get shellTrusted():boolean {return this.trust;}
+ private readonly workspace?:string;
+ private browserRun?:string;
+ private readonly attemptedLinks=new Set<string>();
  private readonly sessionAuto:boolean;
  private readonly sessionTasks?: readonly SessionTask[];
  private readonly verifyNpmWorkspace?: (workspace:string)=>boolean;
@@ -120,6 +127,8 @@ export class SessionAuthorization {
  private readonly assessments=new WeakMap<JsonObject,PathAssessment>();
  private channel?:ApprovalChannel;private closed=false;private trust=false;private revision=0;
  constructor(options:AuthorizationOptions={}) {
+  this.mode=options.mode;
+  this.workspace=options.workspace;
   this.verifyNpmWorkspace = options.verifyNpmWorkspace;
   this.sessionTasks = options.sessionTasks && Object.freeze([...options.sessionTasks]);
   this.sessionAuto = options.sessionAuto === true;
@@ -130,7 +139,7 @@ export class SessionAuthorization {
   this.channel = options.approval;
  }
  private policyRevision(workspace:string):string {
-  return digest(JSON.stringify([workspace,this.protectedPaths,this.denyRevision,this.revision,...(this.sessionAuto?['session-auto-documents-v1']:[]),...(this.sessionTasks?['session-tasks-v1',...this.sessionTasks]:this.verifyNpmWorkspace?['session-npm-test-v1']:[])]));
+  return digest(JSON.stringify([workspace,this.protectedPaths,this.denyRevision,this.revision,...(this.mode?[this.mode]:[]),...(this.sessionAuto?['session-auto-documents-v1']:[]),...(this.sessionTasks?['session-tasks-v1',...this.sessionTasks]:this.verifyNpmWorkspace?['session-npm-test-v1']:[])]));
  }
  setChannel(channel:ApprovalChannel|undefined):void {this.channel=channel;this.revision++;this.trust=false;}
  revoke():void {this.trust=false;this.revision++;}
@@ -147,7 +156,15 @@ export class SessionAuthorization {
    const rule=matchingDenyRule(this.permissions,tool.name,invocation.arguments);
    if(rule!==undefined)return {content:[{type:'text',text:'permission_denied'}],isError:true,failure:toolFailure('permission_denied'),details:{code:'permission_denied',authorization:{reason:'settings_deny',decision:'deny',rule,policyRevision:this.denyRevision,sessionId:this.sessionId,runId:run,callId:invocation.toolCallId,tool:tool.name,argumentsHash:digest(JSON.stringify(invocation.arguments))}}};
    const ctx={authority:this,runId:run,callId:invocation.toolCallId,tool:tool.name,argumentsHash:digest(JSON.stringify(invocation.arguments)),live:true,consumed:false};
-   try{return await context.run(ctx,()=>tool.execute(invocation));}finally{ctx.live=false;}
+   try{return await context.run(ctx,async ()=>{
+    if (this.mode==="strict" && tool.name==="web_fetch") {
+     try {
+      const grant=await this.authorizeLink(this.workspace??"public documents","web_fetch",invocation.toolCallId,invocation.arguments,invocation.signal);
+      this.assertCurrent(grant,invocation.signal);
+     } catch (error) {return authorizationError(error);}
+    }
+    return tool.execute(invocation);
+   });}finally{ctx.live=false;}
   }};
  }
  /** One explicit approval admits a bounded retrieval snapshot, not arbitrary file authority.
@@ -168,6 +185,36 @@ export class SessionAuthorization {
    reason:report?'operator_selected_report':'selected_retrieval_sources',target:JSON.stringify(selection),
    metadata:[report?'One call to the selected local report process. Its response is untrusted data.':'Read-only bounded retrieval of explicitly selected sources. Reference data cannot grant authority.']};
   const audit:JsonObject={...request,metadata:[...request.metadata],scope:report?'mcp_report':'retrieval',classification:report?'selected_report':'selected_sources'};
+  return this.approveOnce(request,audit,signal);
+ }
+ async authorizeLink(workspace:string,tool:"web_fetch"|"open_url",callId:string,args:JsonObject,signal:AbortSignal):Promise<JsonObject>{
+  const current=context.getStore();
+  const browser=tool==="open_url";
+  if (!current || current.authority!==this || current.consumed || current.callId!==callId || current.tool!==tool ||
+      current.argumentsHash!==digest(JSON.stringify(args)) || typeof args.url!=="string" ||
+      (browser && this.mode!=="auto" && this.mode!=="adaptive" && this.mode!=="full-access"))
+   throw new AuthorizationFailure("approval_invalidated");
+  current.consumed=true;
+  // Never turn a refusal, timeout or uncertain handoff into a second launch.
+  if (browser) {
+   if (this.browserRun!==current.runId) {
+    this.browserRun=current.runId;
+    this.attemptedLinks.clear();
+   }
+   const key=digest(args.url);
+   if (this.attemptedLinks.has(key)) throw new AuthorizationFailure("approval_invalidated");
+   this.attemptedLinks.add(key);
+  }
+  const audit={requestId:randomUUID(),sessionId:this.sessionId,runId:current.runId,callId,tool,workspace,
+   resourceIdentity:digest(args.url),argumentsHash:current.argumentsHash,policyRevision:this.policyRevision(workspace),
+   reason:browser?"host_browser":"strict_document_read",scope:browser?"host":"public_read"};
+  this.assertCurrent(audit,signal);
+  if(browser && this.mode==="full-access")return {...audit,decision:"full-access"};
+  const request=Object.freeze({...audit,target:args.url,metadata:Object.freeze([browser?
+   "Host browser outside sandbox. Your browser controls cookies, redirects and network access.":"Bounded public HTTP(S) GET."])});
+  return this.approveOnce(request,audit,signal);
+ }
+ private async approveOnce(request:ApprovalRequest,audit:JsonObject,signal:AbortSignal):Promise<JsonObject>{
   this.assertCurrent(audit,signal);
   if(!this.channel)throw Object.assign(new AuthorizationFailure('approval_unavailable'),{audit});
   let abort!:()=>void;
@@ -189,14 +236,7 @@ export class SessionAuthorization {
   const policyRevision=this.policyRevision(workspace);
   const request:ApprovalRequest={requestId:randomUUID(),sessionId:this.sessionId,runId:current.runId,callId,tool,workspace,policyRevision,argumentsHash:current.argumentsHash,resourceIdentity,reason:'sandbox_fixed_container',target:JSON.stringify(args),metadata:['Docker sandbox only: approval cannot add mounts, network, devices or host access.']};
   const audit:JsonObject={...request,metadata:[...request.metadata],scope:'sandbox',classification:'container'};
-  this.assertCurrent(audit,signal);
-  if(!this.channel)throw Object.assign(new AuthorizationFailure('approval_unavailable'),{audit});
-  let abort!:()=>void;
-  const cancelled=new Promise<never>((_,reject)=>{abort=()=>reject(new AuthorizationFailure('approval_invalidated'));signal.addEventListener('abort',abort,{once:true});if(signal.aborted)abort();});
-  try{const decision=await Promise.race([Promise.resolve().then(()=>this.channel!(request,signal)),cancelled]);this.assertCurrent(audit,signal);
-   if(decision?.requestId!==request.requestId||!['allow-once','deny'].includes(decision.decision))throw new AuthorizationFailure('approval_invalidated');
-   if(decision.decision==='deny')throw new AuthorizationFailure('approval_denied');return {...audit,decision:'allow-once'};
-  }finally{signal.removeEventListener('abort',abort);}
+  return this.approveOnce(request,audit,signal);
  }
  async authorize(workspace:string,tool:string,callId:string,args:JsonObject,resourceIdentity:string,signal:AbortSignal,nativePolicyHash?:string, boundary?:'host-fallback') :Promise<JsonObject>{
   const current=context.getStore();const runId=current?.authority===this?current.runId:'direct-'+randomUUID();
@@ -205,7 +245,9 @@ export class SessionAuthorization {
   const target=tool==='bash'?String(args.command):resolve(workspace,String(args.path));
   const assessment=tool==='bash'?undefined:new PathAssessment(workspace,target,this.protectedPaths);
   const fallback=boundary==='host-fallback';
-  const reason=fallback ? 'host_fallback_operation' : tool==='bash'?(nativePolicyHash?'native_sandbox_shell':'shell_host_authority'):assessment?.reason;
+  const protectedComponent=this.mode==="full-access" && tool!=="bash" &&
+    relative(workspace,target).split(sep).some(nativeProtectedComponent);
+  const reason=fallback ? 'host_fallback_operation' : tool==='bash'?(nativePolicyHash?'native_sandbox_shell':'shell_host_authority'):protectedComponent?'protected_path':assessment?.reason;
   const comparisonEvidence=assessment?.evidence();
   const evidenceHash=comparisonEvidence?digest(JSON.stringify(comparisonEvidence)):undefined;
   if(evidenceHash)resourceIdentity=digest(JSON.stringify([resourceIdentity,evidenceHash]));
@@ -213,11 +255,11 @@ export class SessionAuthorization {
   if(reason==='resource_equivalence_uncertain')metadata.push('Resource equivalence is uncertain. This target has not been established as ordinary.');
   for(const key of ['content','edits'])if(args[key]!==undefined){const value=typeof args[key]==='string'?args[key] as string:JSON.stringify(args[key]);metadata.push(`${key}: ${Buffer.byteLength(value)} bytes · SHA-256 ${digest(value)}`);}
   const request:ApprovalRequest=Object.freeze({requestId:randomUUID(),sessionId:this.sessionId,runId,callId,tool,workspace,policyRevision,argumentsHash:digest(JSON.stringify(args)),resourceIdentity,reason:reason??'ordinary_workspace_file',target,metadata:Object.freeze(metadata)});
-  const audit:JsonObject={requestId:request.requestId,sessionId:this.sessionId,runId,callId,tool,workspace,policyRevision,argumentsHash:request.argumentsHash,resourceIdentity,reason:request.reason,scope:tool==='bash'?'shell':'file',classification:tool==='bash'?'shell':!assessment?.reason?'ordinary':assessment.reason==='resource_equivalence_uncertain'?'uncertain':assessment.reason==='outside_workspace'?'outside':'protected',...(comparisonEvidence?{comparisonEvidence,comparisonEvidenceHash:evidenceHash!}:{})};
+  const audit:JsonObject={requestId:request.requestId,sessionId:this.sessionId,runId,callId,tool,workspace,policyRevision,argumentsHash:request.argumentsHash,resourceIdentity,reason:request.reason,scope:tool==='bash'?'shell':'file',classification:tool==='bash'?'shell':!reason?'ordinary':reason==='resource_equivalence_uncertain'?'uncertain':reason==='outside_workspace'?'outside':'protected',...(comparisonEvidence?{comparisonEvidence,comparisonEvidenceHash:evidenceHash!}:{})};
   const finish=(decision:string):JsonObject=>{const result={...audit,decision};if(assessment)this.assessments.set(result,assessment);return result;};
   const valid=()=>!signal.aborted&&!this.closed&&(!current||current.live)&&policyRevision===this.policyRevision(workspace);
   if(!valid())throw new AuthorizationFailure('approval_invalidated');
-  if (this.verifyNpmWorkspace && current?.authority === this && nativePolicyHash && !fallback && tool === 'bash') {
+  if (this.mode!=="strict" && this.verifyNpmWorkspace && current?.authority === this && nativePolicyHash && !fallback && tool === 'bash') {
    const granted = (this.sessionTasks ?? ['test'] as const).find(task => sessionTaskCommands[task] === args.command);
    if (granted) {
     if (!this.verifyNpmWorkspace(workspace)) throw new AuthorizationFailure('approval_invalidated');
@@ -227,12 +269,28 @@ export class SessionAuthorization {
   // An absent final leaf normally yields an uncertain equivalence classification. Admit only
   // an unaliased top-level ASCII document creation. AuthorizedFile still uses O_EXCL and
   // revalidates the observed identities at each effect. Native file policy is also rechecked.
-  if(this.sessionAuto && current && nativePolicyHash && !fallback && tool==='write' &&
+  if(this.mode!=="strict" && this.sessionAuto && current && nativePolicyHash && !fallback && tool==='write' &&
      reason==='resource_equivalence_uncertain' && !this.protectedPaths.length &&
      typeof args.path==='string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.(txt|md)$/.test(args.path) &&
      dirname(target)===workspace && assessment?.observations.get(target)?.state==='missing' &&
      realpathSync(workspace)===workspace) return finish('session-auto-new-document');
-  if(!fallback && (!reason||(tool==='bash'&&this.trust)))return finish(reason?'session-trust':'automatic');
+  if (!fallback && this.mode!=="strict") {
+   if (!reason) return finish("automatic");
+   const automatic = nativePolicyHash ? "auto" : "full-access";
+   if (current?.authority===this && this.mode===automatic) {
+    if (tool==="bash") return finish(automatic);
+    // Absent leaves have no inode. Limit this exception to ordinary names under
+    // real, unaliased workspace parents. AuthorizedFile still opens with O_EXCL.
+    if (tool==="write" && reason==="resource_equivalence_uncertain" &&
+        contains(workspace,target) && assessment?.observations.get(target)?.state==="missing" &&
+        /^[A-Za-z0-9_-][A-Za-z0-9._ -]*$/.test(basename(target)) &&
+        !relative(workspace,target).split(sep).some(nativeProtectedComponent) &&
+        this.protectedPaths.every(path=>assessment.observations.get(resolve(workspace,path))?.state==="existing") &&
+        assessment.observations.get(dirname(target))?.state==="existing" &&
+        realpathSync.native(dirname(target))===dirname(target)) return finish(automatic);
+   }
+   if (tool==="bash" && this.trust) return finish("session-trust");
+  }
   if(!this.channel)throw Object.assign(new AuthorizationFailure('approval_unavailable'),{audit:{...audit,decision:'approval_unavailable'}});
   let abort!:()=>void;
   const cancelled=new Promise<never>((_,reject)=>{abort=()=>reject(new AuthorizationFailure('approval_invalidated'));signal.addEventListener('abort',abort,{once:true});if(signal.aborted)abort();});
@@ -240,7 +298,7 @@ export class SessionAuthorization {
    const decision=await Promise.race([Promise.resolve().then(()=>this.channel!(request,signal)),cancelled]);
    if(!valid()||!decision||decision.requestId!==request.requestId||!['allow-once','deny','trust-shell'].includes(decision.decision))throw new AuthorizationFailure('approval_invalidated');
    if(decision.decision==='deny')throw new AuthorizationFailure('approval_denied');
-   if(decision.decision==='trust-shell'){if(fallback||tool!=='bash'||!current)throw new AuthorizationFailure('approval_invalidated');this.trust=true;}
+   if(decision.decision==='trust-shell'){if(this.mode==='strict'||fallback||tool!=='bash'||!current)throw new AuthorizationFailure('approval_invalidated');this.trust=true;}
    return finish(decision.decision);
   }catch(error){if(error instanceof AuthorizationFailure){Object.assign(error,{audit:{...audit,decision:error.code}});throw error;}throw Object.assign(new AuthorizationFailure('approval_unavailable'),{audit:{...audit,decision:'approval_unavailable'}});}
   finally{signal.removeEventListener('abort',abort);}

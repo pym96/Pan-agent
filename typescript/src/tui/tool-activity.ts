@@ -17,8 +17,8 @@ function object(value: unknown): value is JsonObject {
  return !!value && typeof value==='object' && !Array.isArray(value);
 }
 
-const nativeNames = ['read','write','edit','bash','web_fetch','mcp_report','retrieve'];
-const approved = ['allow-once','automatic','session-auto-new-document','trust-shell','session-trust','session-task','session-npm-test'];
+const nativeNames = ['read','write','edit','bash','web_fetch','open_url','mcp_report','retrieve'];
+const approved = ['auto','full-access','allow-once','automatic','session-auto-new-document','trust-shell','session-trust','session-task','session-npm-test'];
 
 function validCause(name: string, {code,category,effect}: Failure): boolean {
  const mutating=name==='write'||name==='edit';
@@ -36,7 +36,8 @@ function validCause(name: string, {code,category,effect}: Failure): boolean {
  if(code==='repeated_missing')return name==='read';
  if(code==='file_error'||code==='file_not_found'||code==='unsupported_target')return name==='read'||mutating;
  if(code==='scope_denied')return name==='read'||name==='web_fetch';
- if(code.startsWith('approval_'))return name!=='web_fetch';
+ if(code.startsWith('browser_'))return name==='open_url' && (code==='browser_failed' ? effect==='unknown' : effect==='none');
+ if(code.startsWith('approval_'))return effect==='none'||mutating;
  return true;
 }
 
@@ -49,6 +50,8 @@ function consistentAuthorization(call: Call, runId: unknown, audit: JsonObject, 
  if(decision===undefined)return true; // Some earlier receipts predate the decision field.
  if(typeof decision!=='string')return false;
  if(!approved.includes(decision))return decision===code && decision.startsWith('approval_') && failure?.effect==='none';
+ if(decision==='auto' && !['bash','write'].includes(call.name))return false;
+ if(decision==='full-access' && !['bash','write','open_url'].includes(call.name))return false;
  if(decision==='session-auto-new-document' && call.name!=='write')return false;
  if(['trust-shell','session-trust','session-task','session-npm-test'].includes(decision) && call.name!=='bash')return false;
  // Rechecks may invalidate a grant after a partial operation, but the
@@ -84,6 +87,8 @@ function consistent(call: Call, runId: unknown, result: ToolResult): boolean {
  const {name}=call, {outcome,details:d}=result;
  const failure=outcome?.kind==='failure'?outcome:undefined;
  if(failure && !validCause(name,failure))return false;
+ if(name==="web_fetch" && failure?.code.startsWith("approval_") &&
+    (!object(d)||!object(d.authorization)||d.authorization.reason!=="strict_document_read"))return false;
  if(d===undefined||!outcome&&result.isError)return true;
  const native=nativeNames.includes(name);
  if(!object(d))return !native||!outcome;
@@ -122,6 +127,9 @@ function consistent(call: Call, runId: unknown, result: ToolResult): boolean {
   if((name==='read'||name==='write'||name==='edit') && d.effects!==undefined)toolSuccess(name,result,call.args);
   if(name==='bash' && d.spawned!==undefined)toolSuccess(name,result,call.args);
  }
+ if(name==='open_url')return !d.effects && !d.spawned && (failure ? d.status===undefined :
+   outcome?.kind==='success' && outcome.data.kind==='open_url' && object(audit) && audit.reason==='host_browser' &&
+   (audit.decision==='allow-once'||audit.decision==='full-access'));
  if(name==='bash')return shellReceipt(call,d,failure);
  if(d.spawned!==undefined||d.exitCode!==undefined||d.signal!==undefined)return false;
  if(d.status!==undefined && (failure?d.status!=='failed'&&d.status!=='cancelled':d.status!=='completed'))return false;
@@ -275,6 +283,9 @@ export class ToolActivity {
  get settledSummary(): string {
   if(this.invalid)return this.summary;
   const degraded = this.calls.find(c=>!c.malformed && c.readSummary?.degradation)?.readSummary?.degradation;
+  const browser=this.calls.find(c=>!c.malformed && c.name==='open_url');
+  if(browser?.outcome?.kind==='failure'&&this.failed===1&&!this.unverified)return this.outcomes+' · Browser: '+browser.outcome.explanation+' Copy the public link manually. · :details';
+  if(browser?.outcome?.kind==='success'&&!this.failed&&!this.unverified)return this.outcomes+' · Launcher accepted · browser unverified · :details';
   if(!this.failed&&!this.unverified)return degraded ? this.outcomes+' · '+degraded+' · :details' : this.summary;
   let primary:Failure|undefined,waitSeconds:number|undefined;
   let name='',laterResult=false,uncertain=false;
@@ -290,7 +301,8 @@ export class ToolActivity {
     ? `${primary.code==='rate_limited'?'Upstream rate limit reached.':primary.explanation} Wait at least ${waitSeconds}s.`
     : primary?(laterResult?'Earlier attempt: ':'')+guidance(primary):'Diagnostic unavailable.';
   const caution=uncertain && (!primary || primary.effect==='none')?' Verify effects before retrying.':!primary?' Check prior effects.':'';
-  return this.outcomes+' · '+(degraded?degraded+' · ':'')+reason+caution+' · :details';
+  const manual=this.calls.some(c=>c.name==='open_url'&&c.outcome?.kind==='failure')?' Copy the public link manually.':'';
+  return this.outcomes+' · '+(degraded?degraded+' · ':'')+reason+caution+manual+' · :details';
  }
  evidence(task:string, status:unknown) {
   const question=repositoryQuestion(task);

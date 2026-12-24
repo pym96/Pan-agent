@@ -187,7 +187,10 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 			for (const [i, diagnostic] of tools.lines.entries()) {
 				if (tools.calls[i]?.malformed || tools.calls[i]?.readSummary || tools.calls[i]?.outcome?.kind === "failure") line(diagnostic);
 			}
-			const policyHash = result?.policyHash ?? records.find(record => record.type === "execution.boundary")?.policyHash;
+   const execution = records.find(record=>record.type==="execution.boundary");
+   if(archived && typeof execution?.mode==="string" && ["adaptive","strict","auto","full-access"].includes(execution.mode))
+    line("Recorded session mode: "+execution.mode+" · replay only");
+			const policyHash = result?.policyHash ?? execution?.policyHash;
 			if (typeof policyHash === "string" && /^[a-f0-9]{64}$/.test(policyHash)) field("Sandbox policy SHA-256", policyHash);
 			for (const record of records) {
 				switch (record.type) {

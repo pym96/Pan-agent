@@ -1,0 +1,151 @@
+"""Installed CLI, sealed events, deterministic SSE and a non-launching desktop spy."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import struct
+import sys
+import termios
+
+from installed_pty import Terminal
+
+cli, root = (Path(arg).resolve() for arg in sys.argv[1:])
+root.mkdir()
+work, home, memory = root / "work", root / "home", root / "memory"
+work.mkdir()
+(home / ".pan-agent").mkdir(parents=True)
+settings = home / ".pan-agent/settings.json"
+settings.write_text(json.dumps(dict(schemaVersion=1, provider="deepseek", modelId="deepseek-v4-flash",
+                                    thinkingLevel="high", credentialSource="environment",
+                                    permissions={"deny": ["bash(touch forbidden)"]})))
+initial = settings.read_bytes()
+(root / "outside.txt").write_text("host-visible")
+(work / "marker.txt").write_text("ordinary")
+commands = {
+    "Boundary": "/bin/sh -c 'if test -r ../outside.txt; then echo host >> observed; else echo native >> observed; fi'",
+    "Deny": "touch forbidden",
+    "Fail": "exit 42",
+}
+links = {
+    "Find a page and open it": "https://store.steampowered.com/search/?tags=4231%2C4236&os=mac",
+    "Open another link": "https://example.org/declined",
+    "Open a long link": "https://example.org/" + "X" * 300 + "END",
+    "Open unavailable link": "https://example.org/failed",
+}
+log = root / "launcher.jsonl"
+log.touch()
+env = dict(PATH=os.environ["PATH"], HOME=str(home), TERM="xterm-256color", DEEPSEEK_API_KEY="synthetic",
+           PAN_LAUNCH_LOG=str(log), PAN_TEST_MODEL_LOG=str(root / "requests.jsonl"),
+           PAN_TEST_HOST_COMMANDS=json.dumps(commands), PAN_TEST_LINKS=json.dumps(links),
+           NODE_OPTIONS="--import=" + Path(__file__).with_name("mode-model.mjs").as_uri())
+
+
+def launches():
+    return [json.loads(row) for row in log.read_text().splitlines()]
+
+
+def task(name, approval=False):
+    term.send(name + "\r")
+    term.wait("· running ·")
+    if approval:
+        term.wait("Approval required")
+        term.wait("Selected: Deny")
+        term.send("\x1b[B\r")
+    term.wait("Observed result")
+    term.wait("· idle ·")
+
+
+def resize(width, height):
+    term.offset = len(term.buffer)
+    fcntl.ioctl(term.master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+    term.process.send_signal(signal.SIGWINCH)
+
+
+def browser(name, allow):
+    before = len(launches())
+    term.send(name + "\r")
+    term.wait("open_url · Host browser")
+    term.wait(links[name])
+    term.wait("Selected: Deny")
+    assert len(launches()) == before
+    term.send("\x1b[B\r" if allow else "\r")
+    term.wait("Observed result")
+    term.wait("· idle ·")
+    assert len(launches()) == before + int(allow)
+
+
+# Linux native setup requires the dedicated FUSE runner. Full-access does not.
+modes = ["strict", "auto", "full-access", "adaptive"] if sys.platform == "darwin" else ["full-access"]
+for mode in modes:
+    args = [] if mode == "adaptive" else ["--mode", mode]
+    plain = mode == "auto"
+    term = Terminal(cli, args + ["--memory-root", str(memory)], work,
+                    {**env, **({"NO_COLOR": "1"} if plain else {})})
+    try:
+        term.wait("FULL ACCESS" if mode == "full-access" else mode)
+        term.wait("Write a task.")
+        if mode == "full-access":
+            term.wait("WARNING · FULL ACCESS · no sandbox")
+        term.wait("· idle ·")
+        for command, expected in [(":help", "--mode adaptive"), (":details", "Session mode: " + mode)]:
+            term.send(command + "\r")
+            term.wait(expected)
+            term.send("\x07")
+            term.wait("· idle ·")
+        asks = mode in ["strict", "adaptive"]
+        task("Boundary", asks)
+        assert (work / "observed").read_text().splitlines()[-1] == ("host" if mode == "full-access" else "native")
+        task("Deny")
+        assert not (work / "forbidden").exists()
+        if mode == "strict":
+            task("Read marker", True)
+            assert b"Trust shell for this session" not in term.buffer
+            task("Open another link")
+            assert not launches()
+        elif mode == "full-access":
+            task("Find a page and open it")
+            assert launches()[-1]["args"][-1] == links["Find a page and open it"]
+        else:
+            task("Fail", asks)
+            browser("Open another link", False)
+            browser("Find a page and open it", True)
+            browser("Open unavailable link", True)
+            size = len(launches())
+            term.send("Open a long link\r")
+            term.wait("Selected: Deny")
+            term.send("\x1b[B")
+            term.wait("Selected: Allow once")
+            resize(40, 12)
+            term.wait("Review all pages")
+            term.send("\x1b[B")
+            term.send("\x1b[6~")
+            term.wait("END")
+            term.wait("Selected: Deny")
+            term.send("\x03")
+            term.wait("· idle ·")
+            assert len(launches()) == size
+        term.send("\x04")
+        term.wait("Pan closed")
+        assert term.process.wait(timeout=8) == 0
+        assert settings.read_bytes() == initial
+        assert b"private-launcher-canary" not in term.buffer
+        print(mode, "PASS", flush=True)
+    finally:
+        term.close(root / (mode + ".pty"))
+
+assert len(launches()) == (5 if sys.platform == "darwin" else 1)
+for item in launches():
+    assert item["file"] == ("/usr/bin/open" if sys.platform == "darwin" else "/usr/bin/gio")
+    assert item["cwd"] == "/" and item["shell"] is False
+    assert not {"NODE_OPTIONS", "BROWSER", "DEEPSEEK_API_KEY"}.intersection(item["envKeys"])
+for archive in (memory / "runs").glob("*/events.jsonl"):
+    records = [json.loads(row)["record"] for row in archive.read_text().splitlines()]
+    boundary, = [r for r in records if r["type"] == "execution.boundary"]
+    assert boundary["mode"] in modes
+    for r in records:
+        if r.get("toolName") == "open_url":
+            assert "example.org" not in str(r) and "steampowered" not in str(r)
+        if r["type"] == "tool.settled" and r["toolName"] == "bash":
+            expected = {"strict": "allow-once", "adaptive": "allow-once", "auto": "auto", "full-access": "full-access"}
+            assert r["details"]["authorization"]["decision"] == ("deny" if r["text"] == "permission_denied" else expected[boundary["mode"]])

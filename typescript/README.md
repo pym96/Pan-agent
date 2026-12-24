@@ -22,9 +22,28 @@ Pan 0.1.10 includes `pan-agent settings path`, `pan-agent settings show` and `pa
 
 The installed launcher selects the Native kernel and native workspace sandbox. Running `pan-agent` from home opens `~/pan-workspace`, creating it on first use. Run the same command in a project to work in that directory. The archive for both lives at `~/.pan-agent/archives`. Use `--workspace` and `--memory-root` to override them and keep their directories disjoint. First launch in a terminal offers configuration and reuses saved settings on later runs. No API request is made before a task is submitted.
 
+## Choose a session mode
+
+Run `pan-agent` for the default. To choose a mode for one process, run `pan-agent --mode strict`, substituting any name below. Use `:details` to check your session, `:help` for commands and `:exit` to end it. Modes never persist.
+
+| Mode | Shell and children | Approvals | Open a link |
+|---|---|---|---|
+| `adaptive` (default) | Native sandbox | Shell asks. Ordinary existing files run directly. | Confirm each link |
+| `strict` | Native sandbox | Each model tool action asks. No session trust. | Disabled |
+| `auto` | Native sandbox | Ordinary files and Shell run directly. | Confirm each link |
+| `full-access` | Host user | Ordinary files and Shell run directly. | Automatic |
+
+**Warning** — `--mode full-access` gives arbitrary Shell commands the authority of your host account, including network access and access to protected and outside files. Shell can change files or start programs without prompting. Direct file checks, explicit tool deny rules, configured retrieval and MCP approvals still apply to those tool requests. They cannot contain a host Shell. Use only in a trusted environment. Exit to revoke the mode.
+
+In auto and full-access, ordinary creation includes a new simple ASCII filename under an existing real workspace directory. Aliases, protected paths and uncertain identities can require review or be denied. Legacy `--trusted-local`, Docker, resource grants and task preauthorizations are separate launch choices. Native offline excludes web and browser tools. Only adaptive can offer manual fallback after an eligible native setup failure, for a fresh task with separate approvals.
+
+Try “Find me the Steam search page for Mac games and open it.” Pan can offer the typed `open_url` tool. For a consent prompt, inspect the complete destination with Page Down, then use an arrow and Enter to allow once. Enter alone denies. A resize resets the choice. Unlike a document read, opening a link hands it to the host browser outside the sandbox. The browser controls DNS, cookies, redirects and network access. A launcher acknowledgement cannot confirm delivery or rendering. On failure, copy the public link manually.
+
+Add `"open_url"` to `permissions.deny` to disable this tool. A session can attempt a given canonical URL once per task. The tool accepts public HTTP(S) links with no embedded credentials or private address literals. macOS uses `/usr/bin/open` and Linux uses `/usr/bin/gio open`. A graphical desktop and a configured browser are required. In full-access Pan looks for an opening request in the submitted English or Chinese text before offering this tool. This language hint can miss requests or misread intent. For reliable confirmation choose adaptive or auto.
+
 ## Read public documentation in conversation
 
-In a native public workspace, ask “Which license does https://github.com/cli/cli use?” or give the model a public reference URL as part of a coding question. The model can choose the typed `web_fetch(url)` tool. It receives a source URL and a bounded excerpt of untrusted text. Specific GitHub questions about public sources alone expose only this tool for that turn.
+In a native public or full-access workspace, ask “Which license does https://github.com/cli/cli use?” or give the model a public reference URL as part of a coding question. The model can choose the typed `web_fetch(url)` tool. It receives a source URL and a bounded excerpt of untrusted text. Specific GitHub questions about public sources alone expose only this tool for that turn.
 
 To include local evidence, ask “Compare local guide.md with https://github.com/cli/cli” or “对比本地 guide.md 和 https://github.com/cli/cli”. Qualify each local file with `local`, `workspace` or `本地`, especially when naming files in the remote repository too. Quote filenames with spaces. A single bare file can also be paired directly with a URL, as in `Compare guide.md with URL`. Pan recognizes common comparison forms. If a source is ambiguous, name its relative workspace path explicitly. An `@` alone gives no local read access. For an attached comparison the model uses your selected snapshots and `web_fetch`. Ordinary coding tasks keep their usual permissions.
 

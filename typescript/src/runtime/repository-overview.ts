@@ -167,6 +167,14 @@ function comparisonUrls(links: readonly string[], questionMark?: string): Set<st
   return urls;
 }
 
+// An extra hint for the unprompted host mode and explicit open questions.
+// Never inspect attachment bodies or URLs for intent. Consent is checked separately.
+export function requestsBrowser(task:string):boolean {
+  const {marked}=referenceSources(decodeTaskInput(task)?.prompt??task);
+  if (comparison.test(marked) || /\b(?:do not|don['’]t|never|without|not)\b|不要|别|禁止|无需/i.test(marked))return false;
+  return /\bopen\b(?![- ](?:source|issues?\b|pull request))|\blaunch (?:the |my )?browser\b|打开|打開|在浏览器中|在瀏覽器中/i.test(marked);
+}
+
 export function repositoryQuestion(task: string): RepositoryQuestion | undefined {
   const attached = decodeTaskInput(task);
   const prompt = (attached?.prompt ?? task).trim();
@@ -321,6 +329,10 @@ export interface RepositoryResult extends KernelRunResult {
   readonly requests: number;
   readonly failureCode?: ReturnType<typeof publicReadError> | "transport_timeout";
 }
+export function publicReadBoundary(mode:unknown):boolean {
+  return mode==="native-macos-public" || mode==="native-linux-public" || mode==="full-access";
+}
+
 export async function repositoryOverview(question: RepositoryQuestion, mode: unknown, read: RepositoryRead,
     cancelled: AbortSignal, proxy: boolean,
     onThrottle?: (throttle:UpstreamHttpError, metadata?:string) => void): Promise<RepositoryResult> {
@@ -332,7 +344,7 @@ export async function repositoryOverview(question: RepositoryQuestion, mode: unk
   if (!question.slug) return result("incomplete", "invalid_repository_question", question.problem ?? usage);
   if (mode === "native-macos-offline" || mode === "native-linux-offline")
     return result("incomplete", "repository_offline", "Native networking is offline. Restart pan-agent without --native-offline to read a public repository.");
-  if (mode !== "native-macos-public" && mode !== "native-linux-public")
+  if (!publicReadBoundary(mode))
     return result("incomplete", "repository_mode_unavailable", "Repository overviews require the native public workspace mode. Start pan-agent in a project directory.");
   const slug = question.slug;
   const source = "https://api.github.com/repos/" + slug;

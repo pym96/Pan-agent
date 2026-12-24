@@ -18,6 +18,8 @@ const errors = {
   unsupported_target: ["resource", "check_target", "Target rejected. Use a permitted regular file."],
   file_error: ["resource", "check_target", "File operation failed. Check access and target."],
   edit_conflict: ["resource", "read_current_file", "Match unique non-overlapping text in the current file."],
+  browser_unavailable: ["execution", "stop", "Browser unavailable. Offer the public link for manual copying. Do not retry."],
+  browser_failed: ["execution", "stop", "Browser handoff uncertain. Check the browser or copy the link. Do not retry."],
   shell_exit: ["execution", "check_command", "Command exited unsuccessfully."],
   shell_timeout: ["execution", "check_command", "Command timed out."],
   shell_failed: ["execution", "check_command", "Shell execution failed."],
@@ -40,6 +42,7 @@ const errors = {
   tool_failed: ["unknown", "stop", "Unclassified tool failure."],
 } as const;
 
+export const browserReceipt = "Host launcher accepted the URL. Browser delivery and rendering are unverified. Do not retry.";
 export type ToolErrorCode = keyof typeof errors;
 type FailureEffect = "none" | "partial" | "unknown";
 export function toolFailure(code: ToolErrorCode, effect: FailureEffect = "none") {
@@ -51,6 +54,7 @@ export function toolFailure(code: ToolErrorCode, effect: FailureEffect = "none")
 type Failure = ReturnType<typeof toolFailure>;
 type Data =
   | {kind: "content"}
+  | {kind: "open_url"}
   | {kind: "read" | "write"; bytes: number}
   | {kind: "edit"; bytes: number; edits: number}
   | {kind: "bash"; exitCode: 0}
@@ -235,6 +239,10 @@ function outputData(kind: ToolOutputKind, result: ToolResult, args?: JsonObject)
   const block = result.content[0];
   requireOutput(result.toolName === kind && block?.type === "text" && result.content.length === 1);
   const d = result.details as JsonObject | undefined;
+  if (kind === "open_url") {
+    requireOutput(d?.status === "launcher_accepted" && block.text === browserReceipt);
+    return {kind};
+  }
   if (kind === "web_fetch") {
     const page = JSON.parse(block.text);
     requireOutput(typeof page.requestedUrl === "string" && (!args || page.requestedUrl === args.url));
@@ -287,7 +295,7 @@ function outputData(kind: ToolOutputKind, result: ToolResult, args?: JsonObject)
 export function toolSuccess(kind: ToolOutputKind, result: ToolResult, args?: JsonObject): ToolOutcome {
   const data = outputData(kind, result, args);
   const effect = kind === "write" || kind === "edit" ? "committed"
-    : kind === "bash" || kind === "content" ? "unknown" : "none";
+    : kind === "bash" || kind === "content" || kind === "open_url" ? "unknown" : "none";
   return {version: 1, kind: "success", data, effect, recovery: "continue"};
 }
 
@@ -357,7 +365,7 @@ export function modelToolError(result: ToolResult): string {
   const failure = result.outcome?.kind === "failure"
     ? toolFailure(result.outcome.code, result.outcome.effect) : toolFailure("tool_failed", "unknown");
   const {code, category, effect, recovery, explanation} = failure;
-  const hint = result.toolName === "mcp_report" && code === "tool_unavailable" ? "Tool mcp_report not found. "
+  const hint = result.toolName === "open_url" ? "No retry. Offer a public link to copy instead. " : result.toolName === "mcp_report" && code === "tool_unavailable" ? "Tool mcp_report not found. "
     : result.toolName === "mcp_report" && code === "invalid_input" ? "mcp_report expects {}. " : "";
   let read = "";
   try { read = readSummary(result)?.text ?? ""; } catch { /* A malformed optional receipt cannot supply model guidance. */ }
