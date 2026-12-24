@@ -95,3 +95,9 @@ The [installed copy check](copy-output.py) captures terminal controls in an isol
 The [installed public document fixture](public-documents.mjs) checks large static HTML extraction, Unicode-safe multi-window reads, exact HTTP query targets across redirects and windowed reads, redirect and failure handling, GitHub license fallback, DNS reply validation, macOS proxy selection and the exact CONNECT authority at a recording loopback listener. The Linux matrix and the focused macOS job run it without external document requests. On an affected Mac, append `--live-macos` to the fixture invocation to exercise the OS-selected proxy against GitHub and example.com. Use `--live-queries` to check just the GitHub repository tab and paginated user API. Both optional probes make real public HTTPS requests with no model provider.
 
 [Session mode PTY checks](mode-pty.py) exercise installed full-access on Linux and macOS, plus all native modes on macOS. The [preload](mode-model.mjs) intercepts the fixed desktop launcher and uses the existing offline model fixture. PTY logs and synthetic workspace evidence stay in the gate output.
+
+## Image input
+
+[image-pty.py](image-pty.py) exercises the installed terminal with a synthetic PNG. [image-model.mjs](image-model.mjs) intercepts fetch and supplies deterministic OCR for CI. Tests inspect both Kimi payloads, cancellation, replacement after capture, DeepSeek text, unavailable OCR, provider rejection, image echo, ordinary prompt continuity and archive replay. The installed test uses the default Mac mode and a temporary Linux full-access workspace without FUSE. No model tools are offered on image turns.
+
+To also exercise the system recognizer, pass an absolute synthetic PNG path as a third argument after the installed CLI and fresh evidence directory. It should visibly read PAN AGENT 266. This fixture records requests including synthetic bytes in the test output directory. Never use personal images.

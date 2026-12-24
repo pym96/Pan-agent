@@ -54,3 +54,5 @@ The default suite and current runtime CI preload [a private test HOME](offline-e
 [Public GET recovery](web-recovery.test.ts) checks the exact macOS VPN eligibility rules with simulated proxy, route and socket effects, synthetic DNS rejection, the native HTTP parser with a substituted loopback peer, fake-clock deadlines, cancellation, retry limits, GitHub quota expiry and LICENSE and README fallback. [Repository tests](repository-overview.test.ts) cover the read-only tool set and repeat stop. [Daily terminal tests](native-scrollback.test.ts) distinguish a finished model turn from available evidence. [Tool outcomes](tool-outcome.test.ts) checks provider messages and replay for the same policy.
 
 [Session mode tests](session-modes.test.ts) cover launch selection, scoped authorization, browser consent, stale grants, launcher failure and redacted replay.
+
+[image-input.test.ts](image-input.test.ts) checks Kimi wire encoding, malformed PNGs, capture limits and identity, aliases, revoked reads and incomplete review. The [installed PTY](../../scripts/runtime-ci/image-pty.py) covers the packaged flow.

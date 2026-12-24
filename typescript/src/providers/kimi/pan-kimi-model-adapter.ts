@@ -1,3 +1,4 @@
+import { inspectPng, maxPngBytes } from "../../protocol/png.ts";
 /** #53 Pan-owned Kimi Code ModelAdapter: canonical Context in, one assembled canonical outcome out.
  *  OpenAI-compatible streaming chat completions on the frozen official endpoint.
  *  Legacy remains stateless; K3 continuation is private and exact-message-bound. No raw error detail. */
@@ -116,7 +117,16 @@ function encodeMessages(systemPrompt: string, messages: readonly Message[], cont
 	const encoded: WireRecord[] = [{ role: "system", content: systemPrompt }];
 	for (const [index, message] of messages.entries()) {
 		if (message.role === "user") {
-			encoded.push({ role: "user", content: encodeSingleText(message.content, "kimi_user_text_blocks_unsupported") });
+			const [question, image] = message.content;
+            if (message.content.length === 2 && question?.type === "text" && image?.type === "image") {
+                if (image.mediaType !== "image/png" || image.data.length > Math.ceil(maxPngBytes/3)*4)
+                    protocol("kimi_image_input_invalid");
+                const bytes = Buffer.from(image.data, "base64");
+                if (bytes.toString("base64") !== image.data) protocol("kimi_image_input_invalid");
+                try { inspectPng(bytes); } catch { protocol("kimi_image_input_invalid"); }
+                encoded.push({role:"user", content:[{type:"text",text:question.text},
+                    {type:"image_url",image_url:{url:"data:image/png;base64,"+image.data}}]});
+            } else encoded.push({ role: "user", content: encodeSingleText(message.content, "kimi_user_text_blocks_unsupported") });
 			continue;
 		}
 		if (message.role === "assistant") {
@@ -419,7 +429,7 @@ export class PanKimiModelAdapter implements ModelAdapter {
 			if (lineage && !this.#continuation.unchanged(lineage, request)) protocol("kimi_continuation_unavailable");
 			validateModelOutcome(outcome, request.context.messages);
             if (this.#closed) return failure("protocol", "kimi_adapter_disposed", false);
-            if (lineage && outcome.kind === "response") this.#continuation.admit(outcome.message, lineage, reasoning);
+            if (!request.isolated && lineage && outcome.kind === "response") this.#continuation.admit(outcome.message, lineage, reasoning);
 			structure.stage="complete"; return outcome;
 		} catch (error) {
 			if (isAbort(error, request.signal)) return failure("cancelled", "kimi_exchange_cancelled", false);

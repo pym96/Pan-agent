@@ -66,6 +66,7 @@ export type SessionProgress = ModelTextDelta & { readonly runId: string; readonl
 export type ProgressSink = (progress: SessionProgress) => void;
 
 export interface KernelRunRequest {
+    readonly image?: import("../input/image.ts").ImageInput;
 	readonly toolNames?: readonly string[];
   /** Public-read recovery is independent of filtering unrelated tools. */
   readonly publicReadTask?: boolean;

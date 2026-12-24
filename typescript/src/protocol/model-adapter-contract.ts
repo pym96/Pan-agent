@@ -12,6 +12,8 @@ export interface ModelTextDelta { readonly type: "text_delta"; readonly text: st
 export type ModelProgressSink = (delta: ModelTextDelta) => void;
 
 export interface ModelExchangeRequest {
+    /** One independent exchange. Do not retain or consult conversation state. */
+    readonly isolated?: true;
 	readonly onProgress?: ModelProgressSink;
 	readonly sessionId: string;
 	readonly context: ModelContext;

@@ -10,6 +10,20 @@ npm install -g pan-agent
 
 This installs the prebuilt [npm package](https://www.npmjs.com/package/pan-agent). Open a terminal in a project directory and run `pan-agent configure` to select a provider and credential source. Run `pan-agent demo` for the offline example.
 
+## Ask about a screenshot
+
+In the interactive terminal, paste an absolute PNG path followed by your question.
+
+```text
+"/tmp/Agent Shot.png" What does this error mean?
+```
+
+**Enter** reviews the path. **Tab** allows one local read, including a file outside the workspace. **Enter** sends once. **Ctrl-G** cancels before sending. Check **:details** for size limits.
+
+Kimi Code receives the original PNG, including metadata. Use **Ctrl-O** instead of Tab for local OCR. DeepSeek receives only reviewed OCR text. OCR uses Apple Vision on macOS or an existing `/usr/bin/tesseract` on Linux. If recognition fails, paste the relevant text yourself.
+
+Image questions run without prior conversation or tools. Pan saves your question and the reply, which may quote sensitive content. Ask follow-up questions with the needed context.
+
 ## Version and command navigation
 
 Installed commands: `pan-agent loop --help`, `pan-agent goal --help`, `pan-agent execution --help`; root `pan-agent --help` describes Sandbox. `sandbox --help` is not a supported subcommand. The complete user guide and offline installed walkthrough are at https://github.com/pym96/Pan-agent/tree/main/docs/demo/consumer-readiness . They use the existing explicit Faux fixture seam; no provider key is needed. RUNBOOK.md describes the execution/verification boundary.

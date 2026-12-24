@@ -41,3 +41,7 @@ The same receipt checks apply to built-in successes (including generic content) 
 Tab in review captures only the indicated [document](../input/README.md), Ctrl-N records a gap, and Ctrl-P at the summary previews snapshots. Enter at the summary confirms model and archive exposure. Leaving the review discards its choices. Recalled prompts never carry a previous selection. The source notice counts distinct requested skills with nonblank recorded snapshots separately from web text. Copy and replay include scoped bindings and hashes. Full selected text is available through `:details`.
 
 [Session mode summaries](session-mode.ts) show the effective launch choice in :details. In browser and web approval views, Page Down reveals the complete link before Allow once becomes available. Resize resets the review.
+
+## Screenshot review
+
+[image-review.ts](image-review.ts) runs in the interactive workspace. A leading absolute screenshot path and question open a review. Tab or Ctrl-O authorizes local capture. Enter on the last preview page submits the in-memory snapshot. Ctrl-G aborts capture and returns to the draft. The terminal, provider and logs outside Pan can retain content. Use [the package guide](../../README.md#ask-about-a-screenshot) for an example.

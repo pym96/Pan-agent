@@ -118,6 +118,7 @@ def main():
             raise RuntimeError('installed MCP report checks failed')
         if platform.system() == 'Darwin':
             run('host-lifecycle', [sys.executable, str(ROOT/'scripts/runtime-ci/host-lifecycle.py'), str(cli), str(out/'host-lifecycle')])
+        run('image-pty', [sys.executable, str(ROOT/'scripts/runtime-ci/image-pty.py'), str(cli), str(out/'image-pty')])
         run('session-modes', [sys.executable, str(ROOT/'scripts/runtime-ci/mode-pty.py'), str(cli), str(out/'session-modes')])
         run('copy-output', [sys.executable, str(ROOT/'scripts/runtime-ci/copy-output.py'), str(cli), str(out/'copy-output')])
         run('mcp-tui', [sys.executable, str(ROOT/'scripts/runtime-ci/mcp-tui.py'), str(cli), str(out/'mcp-tui')])

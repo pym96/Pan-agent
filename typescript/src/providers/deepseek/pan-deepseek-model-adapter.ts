@@ -454,7 +454,7 @@ export class PanDeepSeekModelAdapter implements ModelAdapter {
 			}
 			return failure("transport", "deepseek_transport_failure", true);
 		}
-		if (assembled.outcome.kind === "response") {
+		if (!request.isolated && assembled.outcome.kind === "response") {
 			this.continuations.set(request.sessionId, [
 				...prepared.records,
 				{
@@ -474,7 +474,7 @@ export class PanDeepSeekModelAdapter implements ModelAdapter {
 		validateCanonicalContext(request.context.messages);
 		validateAgentToolDefinitions(request.context.tools);
 		const assistants = request.context.messages.filter((message): message is AssistantMessage => message.role === "assistant");
-		const prior = this.continuations.get(request.sessionId);
+		const prior = request.isolated ? undefined : this.continuations.get(request.sessionId);
 		if (prior !== undefined) {
 			if (prior.length !== assistants.length) protocol("deepseek_session_history_length_mismatch");
 			for (let index = 0; index < prior.length; index += 1) {

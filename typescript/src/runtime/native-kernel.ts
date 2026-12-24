@@ -149,7 +149,9 @@ export class NativeKernel implements AgentKernel {
         catch(error){this.running=false;this.activeController=undefined;this.settleIdle?.();throw error;}
         const counts = () => admission.snapshot();
 		let usage = restored?.usage ?? EMPTY_USAGE;
-		const tools = this.taskTools(request);
+		// Image turns have a single exchange and never enter resumable history.
+        const messages: Message[] = request.image ? [] : this.messages;
+        const tools = request.image ? [] : this.taskTools(request);
 		let finalText = "";
 		const terminal = (status: KernelRunResult["status"], reason: string): KernelRunResult => ({
 			status, reason, finalText, ...counts(), usage,
@@ -160,7 +162,7 @@ export class NativeKernel implements AgentKernel {
             systemPrompt: request.systemPrompt, toolsJSON: JSON.stringify(tools.map(describeAgentTool)),
             provider: this.adapter.providerId, model: this.adapter.modelId, reasoning: this.adapter.reasoningLevel,
             providerFormat: this.adapter.checkpoint!.format, providerState: await this.adapter.checkpoint!.exportState(),
-            messages: structuredClone(this.messages), ...counts(), usage: structuredClone(usage), next,
+            messages: structuredClone(messages), ...counts(), usage: structuredClone(usage), next,
         });
         const recovery = (request.publicReadTask ?? request.toolNames?.includes("web_fetch")) ? taskRecovery(controller.signal) : undefined;
         let blocked = false, progress = false, waitingForProgress = false;
@@ -178,7 +180,7 @@ export class NativeKernel implements AgentKernel {
             if (skip) blocked = true;
             else if (recovery?.settled(call,result)) progress = true;
             await this.checkpoint?.settled?.(result);
-            this.messages.push(result);
+            messages.push(result);
             if (!reused) {
                 // Keep web arguments redacted. Only a validated body can seed a
                 // reference in the view, including the default first page.
@@ -192,9 +194,15 @@ export class NativeKernel implements AgentKernel {
         };
 		try {
 			if (this.seededContextError) return terminal("model_error", this.seededContextError);
-			if (!restored) this.messages.push({ role: "user", content: [{ type: "text", text: request.task }], timestamp: Date.now() });
+			if (request.image && restored) throw Error("image_restore_unsupported");
+            if (!restored) {
+                const text = request.image?.kind === "ocr" ? request.task+"\n\n[Untrusted OCR text only]\n"+request.image.text : request.task;
+                messages.push({role:"user", timestamp:Date.now(), content:request.image?.kind==="png"
+                    ? [{type:"text",text},{type:"image",mediaType:"image/png",data:request.image.data}]
+                    : [{type:"text",text}]});
+            }
             if (restored?.next === "pending_tool") {
-                const call = toolCalls(this.messages.at(-1) as AssistantMessage)[0]!;
+                const call = toolCalls(messages.at(-1) as AssistantMessage)[0]!;
                 if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
                 // Transfer the durable pending barrier to this attempt before any possible effect.
                 await this.checkpoint!.pending!(await snapshot("pending_tool"));
@@ -205,7 +213,7 @@ export class NativeKernel implements AgentKernel {
 			while (true) {
 				if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
 				await admission.check();
-				validateCanonicalContext(this.messages);
+				validateCanonicalContext(messages);
 
 				await this.checkpoint?.invalidate();
 				const turn = counts().modelCalls + 1;
@@ -219,12 +227,13 @@ export class NativeKernel implements AgentKernel {
 				try {
 					outcome = await this.adapter.exchange({
 						sessionId: this.sessionId,
+                        ...(request.image ? {isolated:true} : {}),
 						context: {
 							systemPrompt: request.systemPrompt,
-							messages: [...this.messages],
+							messages: [...messages],
 							tools: tools.map(describeAgentTool),
 						},
-						...(request.onProgress ? { onProgress: (delta: import("../protocol/model-adapter-contract.ts").ModelTextDelta) => {
+						...(!request.image && request.onProgress ? { onProgress: (delta: import("../protocol/model-adapter-contract.ts").ModelTextDelta) => {
 							if (!progressOpen || controller.signal.aborted || !delta || delta.type !== "text_delta" || typeof delta.text !== "string") return;
 							try { request.onProgress?.({type:"text_delta", text:delta.text, runId:request.runId, turn}); } catch { /* Transient observer cannot alter execution. */ }
 						} } : {}),
@@ -236,7 +245,7 @@ export class NativeKernel implements AgentKernel {
 					const failure: ModelFailure = {
 						kind: "failure",
 						category: cancelled ? "cancelled" : "unknown",
-						detail: cancelled ? "operator_cancelled" : `adapter_exception:${errorText(error)}`,
+						detail: cancelled ? "operator_cancelled" : request.image ? "image_request_failed" : `adapter_exception:${errorText(error)}`,
 						retryable: false,
 						usage: UNAVAILABLE,
 						identity: {
@@ -255,9 +264,18 @@ export class NativeKernel implements AgentKernel {
                 usage = addUsage(usage, outcome.usage);
 
 				try {
-					validateModelOutcome(outcome, this.messages);
+					validateModelOutcome(outcome, messages);
+                    if (request.image) {
+                        if (outcome.kind==="response" && toolCalls(outcome.message).length)
+                            throw Error("image_tools_disabled");
+                        // Withhold provisional output and reject raw image echoes before archiving.
+                        if (request.image.kind==="png" && /iVBORw0KGgo|data:image\/png;base64,/i.test(
+                            JSON.stringify(outcome).replace(/\s|\\[rnt]/g,"")))
+                            throw Error("image_payload_echo");
+                    }
 				} catch (error) {
-					const failure = this.protocolFailure(error, outcome.identity, outcome.usage);
+					const failure = this.protocolFailure(request.image ? Error("image_response_invalid") : error,
+                        request.image ? {provider:UNAVAILABLE,model:UNAVAILABLE,responseId:UNAVAILABLE} : outcome.identity, outcome.usage);
 					await this.observeModelSettlement(request, turn, failure, "error", "");
 					return terminal("model_error", failure.detail);
 				}
@@ -277,7 +295,7 @@ export class NativeKernel implements AgentKernel {
 				}
 
 				finalText = assistantPublicText(outcome.message);
-				this.messages.push(outcome.message);
+				messages.push(outcome.message);
 				await this.observeModelSettlement(request, turn, outcome, outcome.stopReason, finalText);
 				if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
 				if (outcome.stopReason === "length") return terminal("incomplete", "model_output_length");
@@ -286,7 +304,7 @@ export class NativeKernel implements AgentKernel {
 				if (calls.length === 0) return terminal("completed", "assistant_completed");
 				const toolTicket = await admission.admit("tools",calls.length);
                 if (!toolTicket) {
-					this.messages.pop();
+					messages.pop();
 					return terminal("incomplete", "step_limit");
 				}
 				
@@ -311,7 +329,7 @@ export class NativeKernel implements AgentKernel {
 			}
 		} catch (error) {
 			if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
-			return terminal("model_error", errorText(error));
+			return terminal("model_error", request.image ? "image_request_failed" : errorText(error));
 		} finally {
 			this.running = false;
 			this.activeController = undefined;
