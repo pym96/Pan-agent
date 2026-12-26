@@ -148,7 +148,7 @@ The compiler is a pinned development dependency. A consumer does not need it. Th
 ```sh
 mkdir pan-consumer
 cd pan-consumer
-npm install /path/to/pan-agent-0.1.14.tgz --omit=dev --ignore-scripts --no-audit --no-fund
+npm install /path/to/pan-agent-0.1.15.tgz --omit=dev --ignore-scripts --no-audit --no-fund
 ./node_modules/.bin/pan-agent --help
 ./node_modules/.bin/pan-agent demo
 ```

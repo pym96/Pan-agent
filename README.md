@@ -39,6 +39,6 @@ pan-agent
 
 At **Write a task.**, enter `Create hello.txt containing Hello from Pan.` This sends the task to your provider and may incur charges. If the proposed write matches your request, approve it. Open `hello.txt` to check the result. Type `:exit` to quit.
 
-In the source build, the default **adaptive** session keeps Shell sandboxed and asks before handing a link to your browser. Use `:details` to check permissions. [Compare launch modes](typescript/README.md#choose-a-session-mode).
+The default **adaptive** session keeps Shell sandboxed and asks before handing a link to your browser. Use `:details` to check permissions. [Compare launch modes](typescript/README.md#choose-a-session-mode).
 
 [Package guide](typescript/README.md) · [MIT license](LICENSE)
