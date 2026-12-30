@@ -14,6 +14,7 @@ export type ModelProgressSink = (delta: ModelTextDelta) => void;
 export interface ModelExchangeRequest {
     /** One independent exchange. Do not retain or consult conversation state. */
     readonly isolated?: true;
+    readonly maxOutputTokens?: number;
 	readonly onProgress?: ModelProgressSink;
 	readonly sessionId: string;
 	readonly context: ModelContext;
@@ -37,5 +38,7 @@ export interface ModelAdapter {
 		exportState(): Promise<unknown>;
 		importState(state: unknown): Promise<void>;
 	};
+	/** Independent adapter with the same deployment and transport, no shared continuation. */
+    forkIsolated?(): ModelAdapter;
 	exchange(request: ModelExchangeRequest): Promise<ModelOutcome>;
 }

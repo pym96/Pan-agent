@@ -453,3 +453,56 @@ test("TURN/1 S1 · steer before a batch, after a tool starts, or after a text an
   } finally {await session.close();}
  }
 });
+
+test("ROUTE/1 G1 active tool may finish, next effect waits for the pending request",async()=>{
+ const {TurnRouting}=await import("../src/runtime/turn-routing.ts");
+ for(const label of ["steer","follow_up"]){
+  const {adapter,faux}=fauxAdapter();
+  let decide!:(outcome:ReturnType<typeof panResponse>)=>void;
+  let ready!:()=>void;
+  const settled=new Promise<void>(resolve=>{ready=resolve;});
+  const effects:string[]=[];
+  const pending:string[]=[];
+  let classifier="";
+  adapter.forkIsolated=()=>({...adapter,exchange:request=>{
+   classifier=JSON.stringify(request.context);
+   return new Promise(resolve=>{decide=resolve;});
+  }});
+  const routing=new TurnRouting((choice,text)=>{if(choice==="steer")pending.push(text);},()=>{});
+  const tool:AgentTool={
+   name:"record",description:"record",parameters:stringParameters,validate:validateFixtureArguments,
+   async execute({toolCallId}){
+    if(toolCallId==="a")routing.submit("Inspect the alternative","tool");
+    effects.push(toolCallId);
+    return {content:[{type:"text",text:"private-result"}]};
+   }
+  };
+  faux.setResponses([
+   panResponse(["a","b"].map(id=>panCall("record",{value:"private-argument"},{id})),{stopReason:"tool_calls"}),
+   panResponse("done")
+  ]);
+  const archiveStore=await RunArchiveStore.open(join(await root(),"memory"));
+  const session=new GeneralAgentSession({kernel:"native",adapter,tools:[tool],systemPrompt:"private-system",
+   memory:{archiveStore,runbook:async()=>({content:"private-runbook",revision:TEST_RUNBOOK_REVISION})},
+   onObservation(event){if(event.type==="tool.settled"&&event.toolCallId==="a")ready();}
+  });
+  try{
+   const completion=session.runTask("initial",undefined,{pending,routing,acknowledge:n=>pending.splice(0,n)});
+   await settled;
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.deepEqual(effects,["a"]);
+   assert.equal(faux.state.callCount,1);
+   assert.doesNotMatch(classifier,/private-/);
+   assert.match(classifier,/tool/);
+   decide(panResponse(label));
+   const result=await completion;
+   assert.equal(result.status,"completed");
+   assert.equal(result.modelCalls,3);
+   const records=await archiveStore.readArchive(result.runId);
+   assert.deepEqual(records.filter(r=>r.type==="model.turn_started").map(r=>r.turn),[1,2]);
+   assert.deepEqual(effects,label==="steer"?["a"]:["a","b"]);
+   const paired=faux.state.requests[1]!.context.messages.filter(m=>m.role==="tool_result");
+   assert.deepEqual(paired.map(m=>[m.toolCallId,m.isError]),[["a",false],["b",label==="steer"]]);
+  }finally{await session.close();}
+ }
+});

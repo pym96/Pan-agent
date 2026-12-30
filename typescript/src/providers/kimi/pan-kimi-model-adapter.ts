@@ -153,6 +153,7 @@ function buildRequest(profile: KimiProfile, request: ModelExchangeRequest, conti
 		stream_options: { include_usage: true },
 	};
 	if (profile.modelId === KIMI_K3_MODEL_ID) body.reasoning_effort = profile.thinkingLevel;
+	if (request.isolated && request.maxOutputTokens) body.max_tokens = request.maxOutputTokens;
 	if (request.context.tools.length > 0) body.tools = encodeToolDefinitions(request.context.tools);
 	return {
 		method: "POST",
@@ -364,6 +365,10 @@ export class PanKimiModelAdapter implements ModelAdapter {
 	}
 
 	dispose(): void { this.#closed = true; this.#controller?.abort(); this.#continuation.dispose(); }
+
+	forkIsolated(): ModelAdapter {
+		return new PanKimiModelAdapter(this.profile, {transport:this.transport});
+	}
 
 	async exchange(request: ModelExchangeRequest): Promise<ModelOutcome> {
         if (this.#closed) return failure("protocol", "kimi_adapter_disposed", false);

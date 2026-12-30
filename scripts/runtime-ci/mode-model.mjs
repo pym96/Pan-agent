@@ -29,7 +29,22 @@ const offline=globalThis.fetch;
 const {existsSync,writeFileSync}=await import("node:fs");
 const {setTimeout:pause}=await import("node:timers/promises");
 globalThis.fetch=async(url,init)=>{
-  if(JSON.parse(init.body).messages.at(-1).content==="Read marker original"){
+  const body=JSON.parse(init.body);
+  const content=body.messages.at(-1).content;
+  if(body.max_tokens){
+    appendFileSync(process.env.PAN_TEST_MODEL_LOG,JSON.stringify(body)+"\n");
+    const {input}=JSON.parse(content);
+    const gate=process.env.PAN_TURN_GATE+".intent";
+    writeFileSync(gate+".started","");
+    for(let i=0;i<1000&&!existsSync(gate);i++)await pause(10,undefined,{signal:init.signal});
+    if(!existsSync(gate))throw Error("intent fixture timed out");
+    const label=input==="Read marker differently"?"steer":"ambiguous";
+    const chunk={id:"route",object:"chat.completion.chunk",model:body.model,created:1,
+      choices:[{index:0,delta:{role:"assistant",content:label},finish_reason:"stop"}],
+      usage:{prompt_tokens:2,completion_tokens:3,prompt_cache_hit_tokens:0,total_tokens:5}};
+    return new Response("data: "+JSON.stringify(chunk)+"\n\ndata: [DONE]\n\n");
+  }
+  if(content==="Read marker original"){
     const gate=process.env.PAN_TURN_GATE;
     writeFileSync(gate+".started","");
     for(let i=0;i<1500&&!existsSync(gate);i++)await pause(10,undefined,{signal:init.signal});

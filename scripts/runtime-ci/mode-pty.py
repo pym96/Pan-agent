@@ -136,7 +136,7 @@ for mode in modes:
             term.wait("Pending Follow 1")
             term.send("Read marker now\x14")
             term.wait("Pending Steer 1 / Follow 1")
-            term.send("untouched draft\r")
+            term.send("untouched draft")
             term.wait("untouched draft")
             (root / "release").touch()
             term.wait("Skipped for steer")
@@ -160,6 +160,57 @@ for mode in modes:
                     runs.append(events[0]["runId"])
             assert len(set(runs)) == 2
             print("TURN/1 installed steering and follow-up PASS", flush=True)
+
+            # At minimum size, release the primary exchange first. Its read
+            # must stay blocked until the separate classifier returns.
+            term.send("\x15")
+            resize(40, 12)
+            term.wait("· idle ·")
+            (root / "release").unlink()
+            (root / "release.started").unlink()
+            before = len(requests.read_text().splitlines())
+            term.send("Read marker original\r")
+            term.wait("Enter sends")
+            term.wait("Ctrl-T Steer")
+            term.until(lambda: (root / "release.started").exists(), "model gate")
+            term.send("Read marker differently\r")
+            term.wait("Classifying")
+            term.wait("Ctrl-G")
+            term.until(lambda: (root / "release.intent.started").exists(), "intent gate")
+            (root / "release").touch()
+            term.wait("Received")
+            assert len(requests.read_text().splitlines()) == before + 2
+            (root / "release.intent").touch()
+            term.wait("Pending Steer 1")
+            term.wait("Skipped for steer")
+            term.wait("Steer sent")
+            term.wait("Observed result")
+            term.wait("· idle ·")
+            calls = [json.loads(row) for row in requests.read_text().splitlines()[before:]]
+            assert len(calls) == 4, calls
+            classifier = calls[0]
+            assert len(classifier["messages"]) == 2 and "tools" not in classifier
+            assert json.loads(classifier["messages"][1]["content"]) == {
+                "task": "Read marker original", "phase": "model", "input": "Read marker differently"}
+            assert "steered" in calls[2]["messages"][-2]["content"]
+            assert calls[2]["messages"][-1]["content"] == "Read marker differently"
+            assert "Classify timing" not in str(calls[1:])
+            (root / "release").unlink()
+            (root / "release.started").unlink()
+            term.send("Read marker original\r")
+            term.until(lambda: (root / "release.started").exists(), "second model gate")
+            term.send("other request\r")
+            term.wait("Unsure")
+            term.wait("Ctrl-T Steer")
+            term.send("\x07")
+            term.wait("Dismissed")
+            term.wait("other request")
+            (root / "release").touch()
+            term.wait("Observed result")
+            term.wait("other request")
+            term.wait("· idle ·")
+            assert "other request" not in requests.read_text().splitlines()[-1]
+            print("ROUTE/1 installed 40x12 concurrent routing and dismissal PASS", flush=True)
         term.send("\x04")
         term.wait("Pan closed")
         assert term.process.wait(timeout=8) == 0

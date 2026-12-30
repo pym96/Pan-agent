@@ -300,10 +300,10 @@ async function interactive(t:TestContext, turns=8){
  const send=(text:string)=>{input.write(text);};
  const idle=()=>wait(()=>ui.phase==='idle');
  const users=()=>faux.state.requests.map(r=>r.context.messages.flatMap(m=>m.role==='user'?m.content.map(c=>c.type==='text'?c.text:'image'):[]));
- return {ui,input,send,idle,faux,hooks,users,events,archiveStore,screen:()=>rendered};
+ return {ui,input,send,idle,adapter,faux,hooks,users,events,archiveStore,screen:()=>rendered};
 }
 
-test('TURN/1 F1 U1 · mixed queue at 40x12, same session, sealed FIFO, busy Enter retains draft',async t=>{
+test('TURN/1 F1 U1 · mixed queue at 40x12, same session, sealed FIFO, unsubmitted draft retained',async t=>{
  const f=await interactive(t);
  const sealed:string[]=[];
  const settle=f.archiveStore.beginRun.bind(f.archiveStore);
@@ -316,7 +316,7 @@ test('TURN/1 F1 U1 · mixed queue at 40x12, same session, sealed FIFO, busy Ente
  const admittedAfter:number[]=[];
  f.hooks.admit=()=>{admittedAfter.push(sealed.length);};
  f.faux.setResponses([
-  ()=>{f.send('later1\x06now\x14later2\x06draft\r');return response('answer');},
+  ()=>{f.send('later1\x06now\x14later2\x06draft');return response('answer');},
   response('corrected'),response('one'),response('two')
  ]);
  f.send('initial\r');
@@ -476,4 +476,159 @@ test('TURN/1 U1 · capacity follows live queue after partial or full drain, pres
   assert.equal(f.ui.editor.text,scenario==='reuse'?'':'extra');
   assert.equal(f.users().at(-1)!.filter(text=>text==='extra').length,scenario==='reuse'?1:0);
  }
+});
+
+test('ROUTE/1 I1 G1 busy Enter uses local timing cues with no classifier and follows after seal',async t=>{
+ const f=await interactive(t);
+ let inferred=0;
+ f.adapter.forkIsolated=()=>{inferred++;return f.adapter;};
+ f.faux.setResponses([
+  ()=>{f.send('完成后再运行测试\r');f.send("Don't edit files yet\r");return response('partial');},
+  response('corrected'),response('next')
+ ]);
+ f.send('initial\r');
+ await f.idle();
+ assert.equal(inferred,0);
+ assert.deepEqual(f.users(),[['initial'],['initial',"Don't edit files yet"],['initial',"Don't edit files yet",'完成后再运行测试']]);
+ assert.equal(f.events.filter(e=>e.type==='run.started').length,2);
+ assert.match(f.screen(),/Enter sends.*paid model/);
+ assert.match(f.screen(),/Pending Steer 1 \/ Follow 1/);
+});
+
+test('ROUTE/1 G1 D1 final text waits, decision belongs to one input, override/cancel reject late results',async t=>{
+ for(const action of ['steer','follow_up','dismiss','cancel','exit']){
+  const f=await interactive(t);
+  let resolve!:(outcome:ReturnType<typeof response>)=>void;
+  let signal:AbortSignal|undefined;
+  f.adapter.forkIsolated=()=>({...f.adapter,exchange:async request=>{
+   signal=request.signal;
+   return new Promise(done=>{resolve=done;});
+  }});
+  f.faux.setResponses([
+   ()=>{f.send('use another path\rnext draft');return response('done');},
+   response('second'),response('third')
+  ]);
+  f.send('initial\r');
+  await wait(()=>!!signal&&f.events.some(e=>e.type==='model.turn_settled'));
+  assert.ok(!f.events.some(e=>e.type==='run.terminal'));
+  assert.match(f.screen(),/Classifying.*use another path/);
+  assert.equal(f.ui.editor.text,'next draft');
+  f.send(({steer:'\x14',follow_up:'\x06',dismiss:'\x07',cancel:'\x03',exit:'\x04'})[action]!);
+  if(action==='exit')await f.ui.closed;
+  else await f.idle();
+  assert.equal(signal?.aborted,true);
+  resolve(response(action==='follow_up'?'steer':'follow_up'));
+  await new Promise(done=>setImmediate(done));
+  assert.equal(f.ui.editor.text,'next draft');
+  const sent=action==='steer'||action==='follow_up';
+  assert.deepEqual(f.users(),sent?[['initial'],['initial','use another path']]:[['initial']]);
+  assert.equal(f.events.filter(e=>e.type==='run.started').length,action==='follow_up'?2:1);
+  if(action==='dismiss'||action==='cancel'){
+   f.send('\x02');
+   assert.match(f.ui.overlay!.lines.join(' '),/Held draft.*use another path/);
+   f.send('\x07');
+   f.send('\x15new task\r');
+   await f.idle();
+   assert.deepEqual(f.users().at(-1),['initial','new task']);
+  }
+ }
+});
+
+test('ROUTE/1 G1 D1 stalled decision blocks both tool calls, follow resumes approval, steer pairs both skips',async t=>{
+ for(const label of ['steer','follow_up']){
+  const f=await interactive(t);
+  let resolve!:(outcome:ReturnType<typeof response>)=>void;
+  f.adapter.forkIsolated=()=>({...f.adapter,exchange:()=>new Promise(done=>{resolve=done;})});
+  f.faux.setResponses([
+   ()=>{f.send('consider the alternative\r');return response(
+    ['one','two'].map(id=>call('read',{path:'marker.txt'},{id})),{stopReason:'tool_calls'});},
+   response('after calls'),response('next task')
+  ]);
+  f.send('initial\r');
+  await wait(()=>!!resolve&&f.events.some(e=>e.type==='model.turn_settled'));
+  assert.equal(f.ui.approval,undefined);
+  assert.ok(!f.events.some(e=>e.type==='tool.started'));
+  resolve(response(label));
+  if(label==='follow_up'){
+   for(const id of ['one','two']){
+    await wait(()=>f.ui.approval?.request.callId===id);
+    f.send('\x1b[B\r');
+   }
+  }
+  await f.idle();
+  const paired=f.faux.state.requests[1]!.context.messages.filter(m=>m.role==='tool_result');
+  assert.deepEqual(paired.map(m=>[m.toolCallId,m.isError]),[['one',label==='steer'],['two',label==='steer']]);
+  assert.equal(f.events.filter(e=>e.type==='tool.started').length,label==='steer'?0:2);
+  assert.equal(f.events.filter(e=>e.type==='tool.skipped').length,label==='steer'?2:0);
+  assert.equal(f.users().length,label==='steer'?2:3);
+  assert.equal(f.users().at(-1)?.at(-1),'consider the alternative');
+ }
+});
+
+test('ROUTE/1 G1 D1 decision during tool start logging prevents execution, preserves paired settlement',async t=>{
+ const f=await interactive(t);
+ let resolve!:(outcome:ReturnType<typeof response>)=>void;
+ f.adapter.forkIsolated=()=>({...f.adapter,exchange:()=>new Promise(done=>{resolve=done;})});
+ f.hooks.observe=event=>{if(event.type==='tool.started')f.send('clarification\r');};
+ f.faux.setResponses([response(call('read',{path:'marker.txt'},{id:'one'}),{stopReason:'tool_calls'}),response('ok')]);
+ f.send('initial\r');
+ await wait(()=>!!resolve);
+ assert.equal(f.ui.approval,undefined);
+ resolve(response('steer'));
+ await f.idle();
+ assert.equal(f.ui.approval,undefined);
+ const archive=await f.archiveStore.readArchive(f.ui.runId);
+ assert.match(JSON.stringify(archive),/steered/);
+ assert.doesNotMatch(JSON.stringify(archive),/must-not-read|Classify timing/);
+});
+
+test('ROUTE/1 D1 recover from API failure, malformed result, conflict and exhausted inference budget',async t=>{
+ for(const kind of ['api','malformed','tool','length','error','conflict','budget','ambiguous']){
+  const f=await interactive(t,kind==='budget'?2:8);
+  let calls=0;
+  f.adapter.forkIsolated=()=>({...f.adapter,exchange:async()=>{
+   calls++;
+   if(kind==='api')throw Error('private-canary');
+   if(kind==='error')return response('',{stopReason:'error',errorMessage:'private-canary'});
+   if(kind==='tool')return response(call('read',{path:'marker.txt'},{id:'skip'}),{stopReason:'tool_calls'});
+   if(kind==='length')return response('steer',{stopReason:'length'});
+   return response(kind==='ambiguous'?'ambiguous':'steer\nfollow_up');
+  }});
+  const text=kind==='conflict'?'完成后再测，现在先别写代码':'use the alternative';
+  f.faux.setResponses([()=>{f.send(text+'\r');return response('done');},response('second')]);
+  f.send('initial\r');
+  await wait(()=>f.events.some(e=>e.type==='model.turn_settled')&&/Unavailable|Invalid|Mixed timing|Limit|Unsure/.test(f.screen()));
+  f.send('\r');
+  assert.equal(f.ui.phase,'running');
+  assert.equal(calls,kind==='conflict'||kind==='budget'?0:1);
+  assert.doesNotMatch(f.screen(),/private-canary/);
+  f.send(kind==='budget'?'\x14':'\x07');
+  await f.idle();
+  assert.equal(f.ui.editor.text,kind==='budget'?'':text);
+  assert.deepEqual(f.users(),kind==='budget'?[['initial'],['initial',text]]:[['initial']]);
+ }
+});
+
+test('ROUTE/1 D1 protected drafts, paste tails, commands and limits cannot send',async t=>{
+ const f=await interactive(t);
+ let calls=0;
+ f.adapter.forkIsolated=()=>{calls++;return f.adapter;};
+ const probes=[':exit','PAN_AGENT_ATTACHED_TASK_V2\n{}','/repo https://github.com/a/b','/tmp/shot.png describe',
+  '@skill:demo','password=private-canary','sk-123456789123456','x'.repeat(8193)];
+ const retained:string[]=[];
+ f.faux.setResponses([()=>{
+  for(const text of probes){
+   f.ui.editor.text=text;
+   f.send('\r');
+   retained.push(f.ui.editor.text);
+  }
+  f.send('\x15\x1b[200~先不要改\x1b[201~\r\x14\x06');
+  retained.push(f.ui.editor.text);
+  return response('done');
+ }]);
+ f.send('initial\r');
+ await f.idle();
+ assert.deepEqual(retained,[...probes,'先不要改']);
+ assert.equal(calls,0);
+ assert.deepEqual(f.users(),[['initial']]);
 });

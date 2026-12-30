@@ -212,6 +212,7 @@ function buildRequest(
 		stream: true,
 		stream_options: { include_usage: true },
 	};
+	if (request.isolated && request.maxOutputTokens) body.max_tokens = request.maxOutputTokens;
 	if (request.context.tools.length > 0) body.tools = encodeToolDefinitions(request.context.tools);
 	return {
 		method: "POST",
@@ -409,6 +410,10 @@ export class PanDeepSeekModelAdapter implements ModelAdapter {
 		this.modelId = profile.modelId;
 		this.reasoningLevel = profile.thinkingLevel;
 		this.transport = options.transport ?? new DeepSeekFetchTransport();
+	}
+
+	forkIsolated(): ModelAdapter {
+		return new PanDeepSeekModelAdapter(this.profile, {transport:this.transport});
 	}
 
 	async exchange(request: ModelExchangeRequest): Promise<ModelOutcome> {

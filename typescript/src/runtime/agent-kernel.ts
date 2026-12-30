@@ -69,6 +69,7 @@ export type ProgressSink = (progress: SessionProgress) => void;
 
 /** One live task only. Acknowledge the exact prefix seen by a successful model exchange. */
 export interface Steering {
+	readonly routing?: import("./turn-routing.ts").TurnRouting;
 	readonly pending: readonly string[];
 	acknowledge(count: number): void;
 }

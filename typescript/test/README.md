@@ -56,3 +56,7 @@ The default suite and current runtime CI preload [a private test HOME](offline-e
 [Session mode tests](session-modes.test.ts) cover launch selection, scoped authorization, browser consent, stale grants, launcher failure and redacted replay.
 
 [image-input.test.ts](image-input.test.ts) checks Kimi wire encoding, malformed PNGs, capture limits and identity, aliases, revoked reads and incomplete review. The [installed PTY](../../scripts/runtime-ci/image-pty.py) covers the packaged flow.
+
+## Busy input timing
+
+From `typescript/`, run `node --import ./test/offline-environment.mjs --experimental-strip-types --test test/turn-routing.test.ts`. The two JSON lines list labeled cases, observations, fractions and nearest-rank p95 in milliseconds. The first times local rules. The second exercises scripted replies through the decision and accounting path, including one event-loop tick. Its tokens are unknown. Neither measures live model quality or latency. [Daily composer tests](daily-workspace.test.ts) and [kernel tests](native-kernel.test.ts) cover decision races and effects. The [installed PTY](../../scripts/runtime-ci/mode-pty.py) gates the primary and auxiliary exchanges separately at 40 × 12.

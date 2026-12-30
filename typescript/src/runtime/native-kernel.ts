@@ -150,9 +150,15 @@ export class NativeKernel implements AgentKernel {
         catch(error){this.running=false;this.activeController=undefined;this.settleIdle?.();throw error;}
         const counts = () => admission.snapshot();
 		let usage = restored?.usage ?? EMPTY_USAGE;
+		// The ledger includes auxiliary calls. Agent turns belong only to
+		// the conversation and its progress/archive sequence.
+		let turns = restoredCounts.modelCalls;
 		// Image turns have a single exchange and never enter resumable history.
         const messages: Message[] = request.image ? [] : this.messages;
         const steering = request.image || restored || this.checkpoint ? undefined : request.steering;
+        const routing = steering?.routing;
+        routing?.open({task:request.task, signal:controller.signal, adapter:this.adapter,
+            admission, maxTurns:this.limits.maxModelTurns, charge:extra=>{usage=addUsage(usage,extra);}});
         const hasSteer = () => !!steering?.pending.length;
         const historyStart = messages.length;
         let firstResponse = false;
@@ -160,7 +166,7 @@ export class NativeKernel implements AgentKernel {
         const tools = request.image ? [] : this.taskTools(request);
 		let finalText = "";
 		const terminal = (status: KernelRunResult["status"], reason: string): KernelRunResult => ({
-			status, reason, finalText, ...counts(), usage,
+			status, reason, finalText, ...counts(), usage:routing?.unreported ? UNAVAILABLE : usage,
 		});
 
         const snapshot = async (next: "model_exchange" | "pending_tool"): Promise<NativeCheckpoint> => ({
@@ -173,6 +179,10 @@ export class NativeKernel implements AgentKernel {
         const recovery = (request.publicReadTask ?? request.toolNames?.includes("web_fetch")) ? taskRecovery(controller.signal) : undefined;
         let blocked = false, progress = false, waitingForProgress = false;
         const settle = async (call: ToolCall, reused?: ToolResultMessage) => {
+            // Check in the same continuation as the action. Each observation,
+            // accounting or decision await can admit another submitted input.
+            while (routing?.barrier) await routing.barrier;
+            controller.signal.throwIfAborted();
             if (!reused && hasSteer()) {
                 messages.push(this.errorResult(call, "steered"));
                 paired++;
@@ -188,6 +198,8 @@ export class NativeKernel implements AgentKernel {
             // Keep every admitted call paired, even within a batch. After a
             // skipped read the provider gets one chance to answer or move on.
             // The start observation and admission barrier can both yield to input.
+            while (routing?.barrier) await routing.barrier;
+            controller.signal.throwIfAborted();
             const redirected = !reused && hasSteer();
             const skip = !reused && !redirected && recovery?.blocked(call);
             const result = reused ?? (redirected ? this.errorResult(call, "steered") : skip ? {...this.errorResult(call,"repeated_read"),details:{webRead:{attempts:0,sent:0}}}
@@ -232,13 +244,17 @@ export class NativeKernel implements AgentKernel {
 				validateCanonicalContext(messages);
 
 				await this.checkpoint?.invalidate();
-				const turn = counts().modelCalls + 1;
+				while (routing?.barrier) await routing.barrier;
+				controller.signal.throwIfAborted();
                 const ticket = await admission.admit("model",1);
                 if(!ticket)return terminal("incomplete","turn_limit");
+				const turn = ++turns;
 				await request.onObservation({ type: "model.turn_started", runId: request.runId, turn });
 				if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
 				await admission.check();
 				if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
+				while (routing?.barrier) await routing.barrier;
+				controller.signal.throwIfAborted();
 				// Snapshot after all admission awaits. Leave pending input recoverable on failure.
 				const texts = steering ? [...steering.pending] : [];
 				const additions: Message[] = texts.map(text => ({
@@ -330,6 +346,8 @@ export class NativeKernel implements AgentKernel {
 				if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
 				if (outcome.stopReason === "length") return terminal("incomplete", "model_output_length");
 
+				while (routing?.barrier) await routing.barrier;
+				controller.signal.throwIfAborted();
 				const calls = batch;
 				if (calls.length === 0) {
 					if (hasSteer()) continue;
@@ -365,6 +383,7 @@ export class NativeKernel implements AgentKernel {
 			if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
 			return terminal("model_error", request.image ? "image_request_failed" : errorText(error));
 		} finally {
+			routing?.close();
 			// A failed first interactive exchange must not silently replay on a later task.
 			if (steering && !firstResponse) messages.length = historyStart;
 			// Cancellation can interrupt a batch with calls still waiting for their paired result.

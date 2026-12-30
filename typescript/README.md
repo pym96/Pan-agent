@@ -228,11 +228,19 @@ In a project, workspace defaults to the current directory, and archives to `~/.p
 
 ## Steer or queue a follow-up
 
-While Pan works, type a plain-text draft. **Enter** leaves a busy draft in place. Choose when Pan should use it.
+During an ordinary task in the interactive terminal, **Enter now sends your draft**. Pan uses clear timing cues first. For example, `先不要修改数据库` steers immediately and `After this finishes, summarize the risks` queues a follow-up. For other requests, Pan may ask your configured provider to choose. Check the pending counts above the prompt.
+
+While timing is undecided, Pan pauses new tools, the next model turn and successful completion. Work already running can finish. Mixed instructions, an uncertain answer, a failure or a timeout leave the choice to you. **Ctrl-T** or **Ctrl-F** overrides a pending choice. **Ctrl-G** dismisses it and resumes work. Pan restores the text to the empty composer or holds it for Ctrl-B if you have already started another draft. A second Enter waits for your choice.
+
+Use these shortcuts directly to skip classification.
 
 - **Ctrl-T · Steer** changes the current task. For example, type `Only inspect the tests` and press Ctrl-T. The current model call or tool can finish. Pan skips remaining planned calls and sends your instructions in order on the next model call, within the same budget and permissions. A steer cannot undo earlier effects.
 - **Ctrl-F · Follow-up** queues a separate task, such as `Summarize the remaining risks`. Pan starts these in order once the previous task completes and seals its archive. Each uses the same conversation, normal tool checks and a fresh task budget. Both actions may incur provider charges.
 - **Ctrl-B** shows the queue. When idle, `:queue` also works. After cancellation, an error, a limit or a missed steer, Pan holds remaining items for manual review. With an empty idle draft, press Ctrl-B inside the queue to restore the first held item. Inspect `:details` and prior effects before sending again. A failed response can leave delivery uncertain.
+
+Automatic timing can be wrong. To reduce mistakes, give one instruction at a time. A classifier call shares your new input, up to 512 Unicode code points from the start of this task and the phase (model or tool) with your provider. It has no tools or conversation history. Pan checks common credential patterns, but cannot recognize arbitrary secrets. Never enter secrets.
+
+Each classification may incur a charge, even if interrupted. Pan uses at most one request per submission and four per task, within the task’s model-call budget. It keeps the last available call for the main conversation. Pan requests up to 256 output tokens and stops waiting after five seconds. A slow or incompatible provider can therefore require manual timing. Ctrl-B shows classification calls and token totals for the current or most recent task when available. Unknown usage stays unknown.
 
 The queue holds up to eight items of 8 KiB each in this terminal. Exiting discards it. Requests that run are archived. Approval prompts retain their normal controls. Submit commands, attachments, screenshots, skill reviews, scoped repository questions, full-access browser requests and manual host fallback tasks with idle Enter. Use Ctrl-G to leave safe paste mode before choosing when to send.
 
