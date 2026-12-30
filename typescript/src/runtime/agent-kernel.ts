@@ -29,6 +29,8 @@ export type SessionObservation =
 			text: string;
 			failure?: ModelFailure;
 	  }
+	| { type: "user.steered"; runId: string; turn: number; texts: readonly string[] }
+	| { type: "tool.skipped"; runId: string; toolCallId: string; toolName: string; reason: "steered" }
 	| { type: "tool.started"; runId: string; toolCallId: string; toolName: string; arguments: unknown }
 	| {
 			type: "tool.settled";
@@ -65,7 +67,14 @@ export { addUsage };
 export type SessionProgress = ModelTextDelta & { readonly runId: string; readonly turn: number };
 export type ProgressSink = (progress: SessionProgress) => void;
 
+/** One live task only. Acknowledge the exact prefix seen by a successful model exchange. */
+export interface Steering {
+	readonly pending: readonly string[];
+	acknowledge(count: number): void;
+}
+
 export interface KernelRunRequest {
+	readonly steering?: Steering;
     readonly image?: import("../input/image.ts").ImageInput;
 	readonly toolNames?: readonly string[];
   /** Public-read recovery is independent of filtering unrelated tools. */

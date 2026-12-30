@@ -202,6 +202,11 @@ export function createCompactPresentation(initialWrite: (line: string) => void =
 						field("Usage", usageText(record.usage));
 						field("Public model text", str(record.text));
 						if (record.failure) field("Model error", JSON.stringify(selected(record.failure, ["category", "detail", "retryable"]))); break;
+					case "user.steered":
+						if (Array.isArray(record.texts)) for (const text of record.texts) field("Steer", str(text));
+						break;
+					case "tool.skipped":
+						field("Skipped for steer", `${str(record.toolName)} · call=${str(record.toolCallId)}`); break;
 					case "tool.started":
 						if (tools.lookup(record.toolCallId)?.malformed) break;
 						field("Tool start event (not proof of execution)", `${str(record.toolName)} · call=${str(record.toolCallId)}`);

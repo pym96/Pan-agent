@@ -3,7 +3,7 @@ import { ImageReview, imageHelp, imageLimits } from './image-review.ts';
 import { hostWarning, modeDetails, modeHelp } from './session-mode.ts';
 import { homedir } from 'node:os';
 import { SkillReview } from './skill-review.ts';
-import { skillRequests } from '../runtime/repository-overview.ts';
+import { repositoryQuestion, requestsBrowser, skillRequests } from '../runtime/repository-overview.ts';
 import { copyOutput } from './copy-output.ts';
 import { credentialGuidance } from './credential-guidance.ts';
 import { markdownRows, paintMarkdown, type StyledCell } from './markdown.ts';
@@ -24,6 +24,18 @@ import type { InputKey } from './terminal-input.ts';
 import type { ApprovalRequest, ApprovalDecision, ApprovalChoice } from '../runtime/authorization.ts';
 
 const minimumColumns=40;
+const turnHelp=[
+ 'Busy: Ctrl-T steers this task at its next model call. Work already running may finish. Unstarted calls are skipped.',
+ 'Ctrl-F queues a follow-up task after successful archive sealing. Each task uses normal checks and may incur provider charges.',
+ 'Plain text only. Up to 8 items, 8 KiB each. Use idle Enter for commands, restricted tasks, attachments and review.',
+ 'Ctrl-B or :queue shows the queue. In that view Ctrl-B restores the first held item to an empty idle draft. Check :details before retrying. Exit discards the queue.'
+];
+type Held={kind:string;text:string;reason:string};
+function ordinaryText(text:string,mode:TuiOptions["mode"]):boolean {
+ return !/^(?:[:]|PAN_AGENT_ATTACHED_TASK_)/.test(text.trimStart()) &&
+  !imageDraft(text)&&!skillRequests(text).length&&!repositoryQuestion(text)&&
+  !(mode==="full-access"&&requestsBrowser(text));
+}
 
 type Focus='composer'|'attachments'|'transcript';
 type Entry={role:'You'|'Pan'|'Tool'|'Notice';text:string;status:string;bindings?:string[]};
@@ -156,6 +168,14 @@ export class DailyWorkspace {
  private readonly activities=new Map<Entry,ToolActivity>();
  private activityEntry?:Entry;
  private task='';
+ private steers:string[]=[];
+ private follows:string[]=[];
+ private held:Held[]=[];
+ private following=false;
+ private interactive=false;
+ private turnError='';
+ private toolFault=false;
+ private queueView?:Overlay;
  private imageReview?:ImageReview;
  private skillReview?:SkillReview;
  private activityView?:ToolActivity;
@@ -169,6 +189,7 @@ export class DailyWorkspace {
  private previewHeight=0;
  private refresh?:NodeJS.Immediate;
  private readonly input:ReadStream;private readonly output:WriteStream;
+ private pasteFrame=false;
  private barrier=false;private readonly raw:boolean;
  private replaying=false;
  private done!:()=>void;readonly closed=new Promise<void>(resolve=>{this.done=resolve;});
@@ -223,11 +244,11 @@ export class DailyWorkspace {
   if(this.imageReview&&event.type!=='key')return;
   if(event.type==='key')this.key(event.text,event.key);
   else if(event.type==='paste-start'){if(!this.approval&&!this.copyReceipt){this.closeSkills();this.closePicker(false);this.overlay=undefined;}}
-  else {if(this.approval||this.copyReceipt)return;this.editor.insert(event.text);this.focus='composer';this.notice='Pasted draft · Not submitted';this.draw();}
+  else {this.pasteFrame=true;if(this.approval||this.copyReceipt)return;this.editor.insert(event.text);this.focus='composer';this.notice='Pasted draft · Not submitted';this.draw();}
  });
  get inputState(){return this.parser.state;}
  private readonly data=(data:Buffer|string):void=>{
-  this.barrier=false;const before=this.inputState;this.parser.feed(typeof data==='string'?data:this.decoder.write(data));const after=this.inputState;
+  this.pasteFrame=false;this.barrier=false;const before=this.inputState;this.parser.feed(typeof data==='string'?data:this.decoder.write(data));const after=this.inputState;
   if(before.pending!==after.pending||(before.mode==='paste')!==(after.mode==='paste'))this.draw();
  };
  private restoreHistory():void {
@@ -244,6 +265,7 @@ export class DailyWorkspace {
  private cancel():void {
   if(this.phase!=='running')return;
   this.phase='cancelling';
+  this.turnError='';
   this.options.session.cancel();
   this.approval?.settle('deny');
   this.closePicker(false);
@@ -293,6 +315,13 @@ export class DailyWorkspace {
   if(key.ctrl&&key.name==='c'){
    if(this.phase==='running'){this.cancel();return;}
    this.interruptAndExit();return;
+  }
+  const turnKey=key.ctrl&&['b','t','f'].includes(key.name??'');
+  if(turnKey&&(this.pasteFrame||this.barrier||this.approval||this.picker||this.copyReceipt||this.imageReview||this.skillReview||this.safePaste))return;
+  if(turnKey&&key.name==='b'&&this.supported()&&(!this.overlay||this.overlay===this.queueView)){
+   if(this.overlay)this.restoreQueued();
+   else this.showQueue();
+   return;
   }
   if(this.imageReview){
    if((!this.supported()||this.barrier)&&!(key.ctrl&&key.name==='g'))return;
@@ -351,6 +380,8 @@ export class DailyWorkspace {
    }
    this.draw();return;
   }
+  if(turnKey){this.enqueue(key.name==='t');return;}
+  this.turnError='';
   if(enter){if(key.meta||this.safePaste){this.editor.insert('\n');this.draw();return;}this.send();return;}
   if(text==='@'&&!this.safePaste&&!key.meta&&!key.ctrl&&/(?:^|\s)$/.test(this.editor.text.slice(0,this.editor.caret))){this.openPicker();return;}
   if(key.name==='left')this.editor.move(-1);else if(key.name==='right')this.editor.move(1);else if(key.name==='up'||key.name==='down'){const delta=key.name==='up'?-1:1;if(!this.editor.vertical(delta,Math.max(1,(this.output.columns??80)-3)))this.recall(delta);}else if(key.name==='backspace')this.editor.backspace();else if(key.ctrl&&key.name==='u')this.editor.clear();else if(key.name==='home'||key.ctrl&&key.name==='a')this.editor.caret=0;else if(key.name==='end'||key.ctrl&&key.name==='e')this.editor.caret=this.editor.text.length;else if(this.printable(text,key))this.editor.insert(text!);this.draw();
@@ -382,6 +413,61 @@ export class DailyWorkspace {
   });
   void this.skillReview.start();
  }
+ private queueLines():string[] {
+  const items=[
+   ...this.held.map(item=>'Held '+item.kind+' ('+item.reason+') · '+terminalText(item.text)),
+   ...this.steers.map(text=>'Pending steer · '+terminalText(text)),
+   ...this.follows.map((text,i)=>(this.following&&i===0?'Running':'Pending')+' follow-up · '+terminalText(text))
+  ];
+  return [...(items.length?items:['Empty']),...turnHelp];
+ }
+ private showQueue():void {
+  this.barrier=true;
+  this.overlay=this.queueView={title:'Task queue · Ctrl-G close',lines:this.queueLines(),offset:0,focus:this.focus};
+  this.draw();
+ }
+ private restoreQueued():void {
+  this.barrier=true;
+  if(this.phase!=='idle'||!this.held.length||this.editor.text||this.selected.length||this.historyIndex!==undefined){
+   this.queueView!.offset=0;
+   this.queueView!.title=this.held.length?'Restore needs empty idle draft':'No held items · Ctrl-G close';
+  }else{
+   this.editor.insert(this.held.shift()!.text);
+   this.focus='composer';
+   this.overlay=this.queueView=undefined;
+   this.notice='Restored · Not submitted';
+   this.turnError='';
+  }
+  this.draw();
+ }
+ private enqueue(steer:boolean):void {
+  const text=this.editor.text;
+  if(!this.supported())return;
+  if(this.phase!=='running')this.turnError='Idle: Enter sends a task';
+  else if(!this.interactive)this.turnError='Unavailable here: use idle Enter';
+  else if(!text.trim())this.turnError='Write a plain text draft';
+  else if(Buffer.byteLength(text)>8192)this.turnError='Over 8 KiB: shorten or use idle Enter';
+  else if(this.selected.length||!ordinaryText(text,this.options.mode))this.turnError='Review needed: use idle Enter';
+  else if(this.held.length+this.steers.length+this.follows.length>=8)this.turnError='Queue full: Ctrl-B to inspect';
+  else{
+   (steer?this.steers:this.follows).push(text);
+   this.editor.clear();
+   if(this.historyIndex!==undefined)this.restoreHistory();
+   this.turnError='';
+  }
+  this.draw();
+ }
+ private queueHint():string {
+  if(this.phase==='cancelling')return '';
+  if(this.turnError)return this.turnError;
+  const pending=this.follows.length-Number(this.following);
+  const state=[];
+  if(this.steers.length)state.push('Steer '+this.steers.length);
+  if(pending)state.push('Follow '+pending);
+  if(state.length)return 'Pending '+state.join(' / ')+'  Ctrl-B';
+  if(this.phase==='running')return this.interactive?'Ctrl-T Steer  Ctrl-F Follow-up  Ctrl-B':'Single task: wait for idle Enter';
+  return this.held.length?'Held '+this.held.length+' · Ctrl-B review and restore':'';
+ }
  private send():void {
   if(!this.supported()){this.notice='Resize terminal · Not submitted';this.draw();return;}
   if(['running','cancelling','command'].includes(this.phase)){this.notice='Busy — draft retained';this.draw();return;}
@@ -410,16 +496,52 @@ export class DailyWorkspace {
   let prepared:string;try{prepared=prepareAttachedTask(text,this.selected);}catch{this.notice='Task preparation denied · draft retained';this.draw();return;}
   this.dispatch(prepared);
  }
- private dispatch(prepared:string,image?:ImageInput):void {
+ private dispatch(prepared:string,image?:ImageInput,following=false):void {
   const before={text:this.editor.text,caret:this.editor.caret,selected:this.selected,chip:this.chip},admitted=this.history.length;
-  this.editor.clear();this.selected=[];this.chip=0;this.phase='running';this.notice='Running · next draft is not submitted';this.draw();
-  void this.options.session.runTask(prepared,image).then(result=>{
-   if(image&&result.status==='model_error')this.entries.push({role:'Notice',status:'Attachment request failed',
+  this.following=following;
+  this.interactive=!!this.options.session.interactiveTurns&&!image&&!this.options.fallback?.status&&ordinaryText(prepared,this.options.mode);
+  this.toolFault=false;
+  this.turnError='';
+  if(!following){
+   this.editor.clear();this.selected=[];this.chip=0;
+   if(this.historyIndex!==undefined)this.restoreHistory();
+  }
+  this.phase='running';this.notice='Running · next draft is not submitted';this.draw();
+  const pending=this.steers;
+  const steering=this.interactive?{pending,acknowledge:(count:number)=>{pending.splice(0,count);}}:undefined;
+  let result:TaskRunResult|undefined;
+  void this.options.session.runTask(prepared,image,steering).then(value=>{
+   if(image&&value.status==='model_error')this.entries.push({role:'Notice',status:'Attachment request failed',
     text:image.kind==='png'?'Review the provider settings or reattach and choose Ctrl-O for local text recognition.':'Check the provider settings or ask with a short description.'});
-   this.options.presentation!.settle(result);
-  },error=>{if(this.history.length===admitted){this.editor.text=before.text;this.editor.caret=before.caret;this.selected=before.selected;this.chip=before.chip;}if(this.active){this.active.status='Partial response · local failure';this.active.text=error instanceof Error?error.message:String(error);this.active=undefined;}this.notice='Local error · inspect the diagnostic';}).finally(()=>{if(this.closing)this.finish();else{this.phase='idle';this.draw();}});
+   this.options.presentation!.settle(value);
+   result=value;
+  }).catch(error=>{
+   if(!following&&this.history.length===admitted&&!this.editor.text&&!this.selected.length){
+    this.editor.text=before.text;this.editor.caret=before.caret;this.selected=before.selected;this.chip=before.chip;
+   }
+   if(this.active){this.active.status='Partial response · local failure';this.active.text=error instanceof Error?error.message:String(error);this.active=undefined;}
+   this.notice='Local error · inspect the diagnostic';
+  }).finally(()=>{
+   if(this.closing){this.finish();return;}
+   const reason=this.phase==='cancelling'?'cancelled':!result?'local error':result.status!=='completed'?result.status:
+    !result.archiveSealed?'unsealed':this.toolFault?'tool error':this.steers.length?'steer arrived too late':'';
+   if(following&&result?.status==='completed'&&result.archiveSealed)this.follows.shift();
+   this.following=false;
+   this.interactive=false;
+   if(reason){
+    for(const text of this.steers)this.held.push({kind:'steer',text,reason:result?.reason==='turn_limit'?'turn limit':reason});
+    for(const text of this.follows)this.held.push({kind:'follow-up',text,reason});
+    this.steers=[];this.follows=[];
+    this.turnError='';
+   }else if(this.follows.length){
+    this.dispatch(this.follows[0]!,undefined,true);
+    return;
+   }
+   this.phase='idle';this.draw();
+  });
  }
  private async command(text:string):Promise<void> {
+  if(text===':queue'){this.showQueue();return;}
   if(text===':skills'){this.openSkills([]);return;}
   if(text===':copy'){this.copyView();return;}
   if(text===':exit'){this.end();return;}
@@ -434,7 +556,7 @@ export class DailyWorkspace {
    }
    else if(text===':trust off'){this.options.session.revokeShellTrust();view.lines.push(this.options.mode==='auto'||this.options.mode==='full-access'?'Launch mode unchanged. Exit to revoke automatic Shell access.':'Shell session trust revoked. Next command requires Allow once.');}
    else if(text===':details'){const lines=[...modeDetails(this.options),imageLimits(this.limit),this.options.provider==='kimi-code'?'Image review · vision or local OCR text · no tools':'Image review · local OCR text only on DeepSeek · no tools'];view.lines.push(...lines);view.copyLines=()=>lines;this.options.presentation!.details(line=>lines.push(line));if(focus==='transcript'){const tool=this.entries.filter(e=>e.role==='Tool')[this.toolCursor];if(tool)view.offset=Math.max(0,view.lines.findIndex(line=>line.includes(tool.text)));}}
-   else if(text===':help')view.lines.push(...(this.options.mode?[modeHelp]:[]),'In native public mode, ask a question about a public document. The model can call web_fetch to read it.','Public GitHub overview: /repo https://github.com/OWNER/REPO (read-only).',...(this.options.mode==='adaptive'?['After native setup is unavailable: :fallback cancel / once / task; select a scope and submit a new task. Each host action needs approval.']:[]),'Enter sends an idle nonblank draft; busy Enter never queues.','Alt-Enter: newline. Ctrl-V: safe paste/edit mode; Ctrl-G exits it.','@ file picker; arrows choose; Tab attaches; Enter only hints; Ctrl-P preview; Ctrl-R remove.','Ctrl-K or :skills searches local skill names. In a skill comparison Enter opens snapshot review, Tab selects, Ctrl-N skips, Ctrl-G cancels. Send shares selected text with the model and archive.','Drag to select text. Ctrl-Y copies the full transcript or current view (including retained tool output). :copy also works from the composer.','Use the terminal scrollbar or wheel to read earlier conversation. Up/Down: prompt history at draft edges.','Compatibility: raw Esc reserves a frame prefix, never Back. Ctrl-G backs out; pending tails drain before raw typing resumes. Paste enters literal data.','Ctrl-C exits while idle, including pickers and views. During a task Ctrl-C cancels, then Ctrl-C exits. Ctrl-D exits even with pending input; :exit quits. :details / :runs / :replay ID are view only.',imageHelp);
+   else if(text===':help')view.lines.push(...(this.options.mode?[modeHelp]:[]),'In native public mode, ask a question about a public document. The model can call web_fetch to read it.','Public GitHub overview: /repo https://github.com/OWNER/REPO (read-only).',...(this.options.mode==='adaptive'?['After native setup is unavailable: :fallback cancel / once / task; select a scope and submit a new task. Each host action needs approval.']:[]),'Enter sends an idle nonblank draft; busy Enter never queues.',...turnHelp,'Alt-Enter: newline. Ctrl-V: safe paste/edit mode; Ctrl-G exits it.','@ file picker; arrows choose; Tab attaches; Enter only hints; Ctrl-P preview; Ctrl-R remove.','Ctrl-K or :skills searches local skill names. In a skill comparison Enter opens snapshot review, Tab selects, Ctrl-N skips, Ctrl-G cancels. Send shares selected text with the model and archive.','Drag to select text. Ctrl-Y copies the full transcript or current view (including retained tool output). :copy also works from the composer.','Use the terminal scrollbar or wheel to read earlier conversation. Up/Down: prompt history at draft edges.','Compatibility: raw Esc reserves a frame prefix, never Back. Ctrl-G backs out; pending tails drain before raw typing resumes. Paste enters literal data.','Ctrl-C exits while idle, including pickers and views. During a task Ctrl-C cancels, then Ctrl-C exits. Ctrl-D exits even with pending input; :exit quits. :details / :runs / :replay ID are view only.',imageHelp);
    else if(text===':context')view.lines.push(`Context messages ${this.options.session.contextMessageCount}`);
    else if(text===':runs'){
     const store=this.options.archiveStore;
@@ -466,6 +588,12 @@ export class DailyWorkspace {
     const header=['REPLAY · view only',activity.settledSummary,...(evidence?[evidence.text]:[]),...bindings];
     const partial=status==='model_error'||status==='incomplete'||status==='cancelled';
     const response=partial?'Partial response · '+status+' · :details':evidence?'Model response':'Final response';
+    for(const record of records){
+     if(record.type==='user.steered'&&Array.isArray(record.texts))
+      for(const text of record.texts)if(typeof text==='string')header.push('Steer · '+terminalText(text));
+     if(record.type==='tool.skipped'&&record.reason==='steered'&&typeof record.toolName==='string')
+      header.push('Skipped for steer · '+terminalText(record.toolName));
+    }
     view.lines=[...header,...activity.lines];
     view.copyLines=()=>[...header,...activity.copyLines,...(final?[response]:[])];
     if(final){view.lines.push(response);view.assistantText=String(final.text);}
@@ -475,7 +603,17 @@ export class DailyWorkspace {
   if(this.overlay===view)this.draw();
  }
  private observe(event:SessionObservation):void {
-  if(event.type==='run.started'){this.liveTail='';this.runId=event.runId;this.task=event.task;this.activityEntry=undefined;const decoded=decodeTaskInput(event.task);this.history.push(decoded?.prompt??event.task);if(this.historyIndex!==undefined)this.restoreHistory();this.entries.push({role:'You',text:decoded?.prompt??event.task,bindings:skillDetails(decoded),status:decoded?`${decoded.attachments.length} attached snapshot(s)`:''});this.active={role:'Pan',text:'',status:event.taskKind==='repository_overview'?'Reading public repository':'Waiting for model'};this.entries.push(this.active);}
+  if(event.type==='run.started'){this.liveTail='';this.runId=event.runId;this.task=event.task;this.activityEntry=undefined;const decoded=decodeTaskInput(event.task);this.history.push(decoded?.prompt??event.task);this.entries.push({role:'You',text:decoded?.prompt??event.task,bindings:skillDetails(decoded),status:decoded?`${decoded.attachments.length} attached snapshot(s)`:this.following?'Follow-up':''});this.active={role:'Pan',text:'',status:event.taskKind==='repository_overview'?'Reading public repository':'Waiting for model'};this.entries.push(this.active);}
+  if(event.type==='run.terminal')this.interactive=false;
+  if(event.type==='tool.settled'&&event.isError&&!(event.outcome?.kind==='failure'&&event.outcome.code==='steered'))this.toolFault=true;
+  if(event.type==='user.steered'&&this.active){
+   for(const text of event.texts){
+    this.history.push(text);
+    this.entries.splice(this.entries.indexOf(this.active),0,{role:'You',text,status:'Steer sent'});
+   }
+  }
+  if(event.type==='tool.skipped'&&this.active)
+   this.entries.splice(this.entries.indexOf(this.active),0,{role:'Notice',text:event.toolName,status:'Skipped for steer'});
   if(event.type==='model.turn_started'&&this.active){
    this.liveTail='';this.active.text='';this.active.status='Waiting for model';
   }
@@ -623,6 +761,8 @@ export class DailyWorkspace {
   else if(info==='Pasted draft · Not submitted')info='Ready';
   const prefix=this.primaryLine()+this.commitTranscript();
   const preview=this.liveRows(columns);
+  const hint=this.queueHint();
+  if(hint&&this.supported()&&this.focus==='composer')preview.push(hint);
   this.previewHeight=preview.length;
   const chips=this.selected.length?' '+this.chips().join(' '):'';
   const remaining=columns-3-physicalWidth(left+right);
@@ -644,6 +784,10 @@ export class DailyWorkspace {
  draw():void {
   this.clearRefresh();
   if(this.phase==='closed')return;
+  if(this.queueView&&this.overlay===this.queueView){
+   this.queueView.lines=this.queueLines();
+   if(this.held.length&&!this.editor.text&&!this.selected.length&&this.phase==='idle')this.queueView.title='Ctrl-B restore first · Ctrl-G close';
+  }else if(!this.approval)this.queueView=undefined;
   const w=Math.max(1,this.output.columns??80),h=Math.max(1,this.output.rows??24);
   const view=this.editor.visual(Math.max(1,w-3));
   if(!this.imageReview&&!this.skillReview&&!this.overlay&&!this.copyReceipt&&!this.picker&&!this.safePaste&&!this.editor.text.includes('\n')){
@@ -704,7 +848,7 @@ export class DailyWorkspace {
    rows.push(...body.slice(-bodyRows));
    if(p){const safe=terminalText(p.editor.text),before=terminalText(p.editor.text.slice(0,p.editor.caret));const col=graphemes(before).reduce((n,g)=>n+width(g),0);const start=Math.max(0,col-(w-5));let off=0,skipped=0;const visible=graphemes(safe).filter(g=>{const n=off;off+=width(g);if(n<start){skipped=off;return false;}return true;}).join('');rows.push({text:`File ${p.capturing?'Capturing':p.loading?'Loading':`${matches.length? p.index+1:0}/${matches.length}`} · Tab Attach · Ctrl-G Back`});cursor={row:rows.length,col:Math.min(w-1,2+col-skipped)};rows.push({text:'@ '+visible,kind:'focus'});const count=pickerRows-2;const begin=Math.max(0,p.index-count+1);for(let i=0;i<count;i++){const index=begin+i;rows.push({text:matches[index]===undefined?'':`${index===p.index?'>':' '} ${terminalText(matches[index]!)}`,kind:index===p.index?'focus':undefined});}}
    rows.push({text:'─'.repeat(w),kind:'secondary'});
-   const chips=this.chips();let chipText=chips.join(' ');if(this.focus==='attachments')chipText=chips.slice(this.chip).join(' ');rows.push({text:chipText?clip(chipText,w-1)+(graphemes(chipText).reduce((n,g)=>n+width(g),0)>w-1?'…':''):'No attachments',kind:this.focus==='attachments'?'focus':'secondary'});
+   const chips=this.chips();let chipText=chips.join(' ');if(this.focus==='attachments')chipText=chips.slice(this.chip).join(' ');rows.push({text:!chipText&&!this.overlay&&!this.safePaste&&!p&&this.queueHint()?this.queueHint():chipText?clip(chipText,w-1)+(graphemes(chipText).reduce((n,g)=>n+width(g),0)>w-1?'…':''):'No attachments',kind:this.focus==='attachments'?'focus':'secondary'});
    const busy=this.phase==='running'||this.phase==='cancelling';rows.push({text:this.approval?'Selected: '+({'deny':'Deny','allow-once':'Allow once','trust-shell':'Trust shell for this session'}[this.approval.choices[this.approval.choice]!]):busy?(this.phase==='cancelling'?'Cancelling · Ctrl-C to exit':'Busy — draft retained · Ctrl-C cancel'):this.historyIndex!==undefined?'History draft — not submitted':this.safePaste?'SAFE PASTE / EDIT · Ctrl-G exits; then Enter Send':this.editor.text.trim()?'Not submitted · Enter Send':'Not submitted · Write a task',kind:'secondary'});
    const start=Math.max(0,view.row-composer+1);const editorRow=rows.length;for(let i=0;i<composer;i++)rows.push({text:(i===0?'> ':'  ')+(view.lines[start+i]??''),kind:this.focus==='composer'?'focus':undefined});
    if(!p)cursor={row:editorRow+view.row-start,col:2+view.col};

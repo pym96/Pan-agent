@@ -10,6 +10,7 @@ import {
 	type AgentKernel,
 	type KernelLimits,
 	type KernelSelector,
+	type Steering,
 	type ObservationSink,
 	type ProgressSink,
 	resolveKernelLimits,
@@ -218,14 +219,18 @@ export class GeneralAgentSession {
 	get kernelKind(): KernelSelector { return this.kernel.kind; }
 	get contextMessageCount(): number { return this.kernel.contextMessageCount; }
 
-	async runTask(task: string, image?: ImageInput): Promise<TaskRunResult> { return this.executeTask(task, undefined, image); }
+	get interactiveTurns(): boolean { return this.kernel instanceof NativeKernel && !this.kernel.checkpointed; }
+
+	async runTask(task: string, image?: ImageInput, steering?: Steering): Promise<TaskRunResult> {
+		return this.executeTask(task, undefined, image, steering);
+	}
 
 	async resumeTask(checkpoint: NativeCheckpoint): Promise<TaskRunResult> {
 		if (!(this.kernel instanceof NativeKernel)) throw new Error("checkpoint_kernel_unsupported");
 		return this.executeTask(checkpoint.task, checkpoint);
 	}
 
-	private async executeTask(task: string, checkpoint?: NativeCheckpoint, image?: ImageInput): Promise<TaskRunResult> {
+	private async executeTask(task: string, checkpoint?: NativeCheckpoint, image?: ImageInput, steering?: Steering): Promise<TaskRunResult> {
 		if (this.closed) throw new Error("GeneralAgentSession is closed");
 		if (task.trim().length === 0) throw new Error("Task must not be blank");
 		if (this.isRunning || this.admitting) throw new Error("A task is already running");
@@ -293,6 +298,8 @@ export class GeneralAgentSession {
                 : (request: import("./agent-kernel.ts").KernelRunRequest) => this.kernel.runTask(request))({
 				runId: writer.runId,
 				task,
+        ...(steering && this.interactiveTurns && !image && !question && !checkpoint && boundaryMode!=="host-fallback"
+            ? {steering} : {}),
         publicReadTask: !!question?.modelRead,
         ...(image ? {image} : {}),
         toolNames: image ? [] : taskToolNames(this.toolNames,question,publicReads,browser),

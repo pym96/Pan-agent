@@ -36,7 +36,7 @@ links = {
 log = root / "launcher.jsonl"
 log.touch()
 env = dict(PATH=os.environ["PATH"], HOME=str(home), TERM="xterm-256color", DEEPSEEK_API_KEY="synthetic",
-           PAN_LAUNCH_LOG=str(log), PAN_TEST_MODEL_LOG=str(root / "requests.jsonl"),
+           PAN_TURN_GATE=str(root / "release"), PAN_LAUNCH_LOG=str(log), PAN_TEST_MODEL_LOG=str(root / "requests.jsonl"),
            PAN_TEST_HOST_COMMANDS=json.dumps(commands), PAN_TEST_LINKS=json.dumps(links),
            NODE_OPTIONS="--import=" + Path(__file__).with_name("mode-model.mjs").as_uri())
 
@@ -125,6 +125,41 @@ for mode in modes:
             term.send("\x03")
             term.wait("· idle ·")
             assert len(launches()) == size
+        if mode == "full-access":
+            requests = root / "requests.jsonl"
+            before = len(requests.read_text().splitlines())
+            term.send("Read marker original\r")
+            term.wait("Ctrl-T Steer")
+            term.wait("Ctrl-F Follow-up")
+            term.until(lambda: (root / "release.started").exists(), "model exchange")
+            term.send("Read marker later\x06")
+            term.wait("Pending Follow 1")
+            term.send("Read marker now\x14")
+            term.wait("Pending Steer 1 / Follow 1")
+            term.send("untouched draft\r")
+            term.wait("untouched draft")
+            (root / "release").touch()
+            term.wait("Skipped for steer")
+            term.wait("Steer sent")
+            term.wait("Follow-up")
+            term.wait("Observed result")
+            term.wait("untouched draft")
+            term.wait("· idle ·")
+            calls = [json.loads(row)["messages"] for row in requests.read_text().splitlines()[before:]]
+            assert len(calls) == 5, calls
+            assert calls[1][-1] == {"role": "user", "content": "Read marker now"}
+            assert calls[1][-2]["role"] == "tool" and "steered" in calls[1][-2]["content"]
+            assert calls[3][-1] == {"role": "user", "content": "Read marker later"}
+            assert "untouched draft" not in str(calls)
+            runs = []
+            for archive in (memory / "runs").glob("*/events.jsonl"):
+                events = [json.loads(row)["record"] for row in archive.read_text().splitlines()]
+                if events[0]["task"] in ("Read marker original", "Read marker later"):
+                    assert events[-1]["type"] == "run.settled"
+                    assert sum(e["type"] == "tool.started" for e in events) == 1
+                    runs.append(events[0]["runId"])
+            assert len(set(runs)) == 2
+            print("TURN/1 installed steering and follow-up PASS", flush=True)
         term.send("\x04")
         term.wait("Pan closed")
         assert term.process.wait(timeout=8) == 0

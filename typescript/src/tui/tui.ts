@@ -56,6 +56,10 @@ export function renderObservation(observation: SessionObservation): string[] {
 					: ["USAGE unavailable"]),
 				...(observation.text ? [`ASSISTANT ${observation.text}`] : []),
 			];
+		case "user.steered":
+			return observation.texts.map(text => "STEER " + text);
+		case "tool.skipped":
+			return [`TOOL skipped name=${observation.toolName} call=${observation.toolCallId} reason=steered`];
 		case "tool.started":
 			return [
 				`TOOL started name=${observation.toolName} call=${observation.toolCallId} arguments=${json(observation.arguments)}`,
@@ -85,6 +89,8 @@ export function renderArchivedRecord(record: Record<string, unknown>): string[] 
 		"repository.overview",
 		"model.turn_started",
 		"model.turn_settled",
+		"user.steered",
+		"tool.skipped",
 		"tool.started",
 		"tool.settled",
 		"run.terminal",

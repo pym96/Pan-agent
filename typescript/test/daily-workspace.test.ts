@@ -1,3 +1,10 @@
+import {GeneralAgentSession, type SessionObservation} from '../src/runtime/session.ts';
+import {RunArchiveStore} from '../src/memory/run-archive.ts';
+import {createPanTrustedLocalTools} from '../src/tools/pan-trusted-local-tools.ts';
+import {scriptedAdapter,response,call} from './pan-fixture.ts';
+import {rm} from 'node:fs/promises';
+import type {TestContext} from 'node:test';
+
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {PassThrough} from 'node:stream';
@@ -268,4 +275,166 @@ test('failure and cancellation replace provisional deltas with the returned part
  assert.doesNotMatch(copied,/private-transient|late|after settlement/);
  assert.match(copied,/returned model_error/);
  assert.match(copied,/returned incomplete/);
+});
+
+async function interactive(t:TestContext, turns=8){
+ const root=await mkdtemp(join(tmpdir(),'pan-turn-'));
+ const archiveStore=await RunArchiveStore.open(join(root,'memory'));
+ const {adapter,faux}=scriptedAdapter();
+ const input=Object.assign(new PassThrough(),{isTTY:true,isRaw:false,setRawMode(value:boolean){this.isRaw=value;}});
+ const output=Object.assign(new PassThrough(),{isTTY:true,columns:40,rows:12});
+ let rendered='';
+ output.on('data',chunk=>{rendered+=chunk;});
+ const presentation=createCompactPresentation();
+ await writeFile(join(root,'marker.txt'),'must-not-read');
+ const events:SessionObservation[]=[];
+ const hooks={observe:(_event:SessionObservation)=>{},admit:()=>{}};
+ const session=new GeneralAgentSession({
+  kernel:'native',adapter,tools:createPanTrustedLocalTools(root).tools,authorization:{mode:'strict',workspace:root},limits:{maxModelTurns:turns},systemPrompt:'test',
+  memory:{archiveStore,runbook:async()=>{hooks.admit();return {content:'test',revision:'sha256:'+'0'.repeat(64)};}},
+  onObservation:event=>{events.push(event);presentation.observe(event);hooks.observe(event);}
+ });
+ const ui=new DailyWorkspace({input,output,session,presentation,archiveStore,model:'test',provider:'test',thinking:'off',workspace:root});
+ ui.start();
+ t.after(async()=>{ui.dispose();await session.close();await rm(root,{recursive:true,force:true});});
+ const send=(text:string)=>{input.write(text);};
+ const idle=()=>wait(()=>ui.phase==='idle');
+ const users=()=>faux.state.requests.map(r=>r.context.messages.flatMap(m=>m.role==='user'?m.content.map(c=>c.type==='text'?c.text:'image'):[]));
+ return {ui,input,send,idle,faux,hooks,users,events,archiveStore,screen:()=>rendered};
+}
+
+test('TURN/1 F1 U1 · mixed queue at 40x12, same session, sealed FIFO, busy Enter retains draft',async t=>{
+ const f=await interactive(t);
+ const sealed:string[]=[];
+ const settle=f.archiveStore.beginRun.bind(f.archiveStore);
+ f.archiveStore.beginRun=async(...args)=>{
+  const writer=await settle(...args);
+  const seal=writer.settle.bind(writer);
+  writer.settle=async(...args)=>{const result=await seal(...args);sealed.push(writer.runId);return result;};
+  return writer;
+ };
+ const admittedAfter:number[]=[];
+ f.hooks.admit=()=>{admittedAfter.push(sealed.length);};
+ f.faux.setResponses([
+  ()=>{f.send('later1\x06now\x14later2\x06draft\r');return response('answer');},
+  response('corrected'),response('one'),response('two')
+ ]);
+ f.send('initial\r');
+ await f.idle();
+ assert.deepEqual(f.users(),[['initial'],['initial','now'],['initial','now','later1'],['initial','now','later1','later2']]);
+ assert.equal(new Set(f.faux.state.requests.map(r=>r.sessionId)).size,1);
+ assert.equal(new Set(sealed).size,3);
+ assert.deepEqual(admittedAfter,[0,1,2]);
+ assert.equal(f.ui.editor.text,'draft');
+ assert.match(f.screen(),/Ctrl-T Steer.*Ctrl-F Follow-up/);
+ assert.match(f.screen(),/Pending Steer 1 \/ Follow 2/);
+ assert.match(f.screen(),/Steer sent/);
+ assert.deepEqual(f.ui.history,['initial','now','later1','later2']);
+});
+
+test('TURN/1 D1 · held on cancel, model failure, exhausted turn, late steer or failed follow-up admission',async t=>{
+ for(const why of ['cancel','failure','limit','late','admission']){
+  const f=await interactive(t,why==='limit'?1:8);
+  let done=false;
+  const queue=()=>{f.send(why==='admission'?'queued\x06draft':'steer\x14queued\x06draft');};
+  f.hooks.observe=event=>{
+   if(why==='late'&&event.type==='run.terminal'&&!done){done=true;queue();}
+  };
+  let admitted=0;
+  f.hooks.admit=()=>{if(++admitted===2&&why==='admission')throw Error('admission denied');};
+  f.faux.setResponses([
+   ()=>{
+    if(why!=='late')queue();
+    if(why==='cancel')f.send('\x03');
+    return response('first');
+   },
+   why==='failure'?response('',{stopReason:'error'}):response('fresh'),response('fresh')
+  ]);
+  f.send('initial\r');
+  await f.idle();
+  assert.equal(f.ui.editor.text,why==='late'?'steerqueueddraft':'draft',why);
+  assert.equal(f.users().length,why==='failure'?2:1,why);
+  if(why!=='late'){
+   f.send('\x02');
+   assert.match(f.ui.overlay!.lines.join(' '),/Held follow-up/);
+   f.send('\x02');
+   assert.equal(f.ui.editor.text,'draft');
+   f.send('\x07');f.send('\x15');f.send('\x02');f.send('\x02');
+   assert.equal(f.ui.editor.text,why==='admission'?'queued':'steer');
+  }
+  f.send('\x15fresh\r');
+  await f.idle();
+  const latest=f.users().at(-1)!;
+  assert.equal(latest.at(-1),'fresh');
+  assert.ok(!latest.includes('steer')&&!latest.includes('queued'),why);
+ }
+});
+
+test('TURN/1 D1 · review, scoped requests, framed paste and overflow stay editable',async t=>{
+ const f=await interactive(t);
+ let snapshots:string[]=[];
+ const proposals=[':exit','/repo https://github.com/a/b','/tmp/shot.png describe','@skill:demo','Compare local a.md with https://example.org/page','x'.repeat(8193)];
+ f.faux.setResponses([()=>{
+  for(const text of proposals){
+   f.ui.editor.text=text;
+   f.send('\x14\x06');
+   snapshots.push(f.ui.editor.text);
+  }
+  f.send('\x15\x1b[200~literal\x14\x06\x1b[201~\x14\x06');
+  snapshots.push(f.ui.editor.text);
+  f.send('\x15\x16safe\x14\x06');
+  snapshots.push(f.ui.editor.text);
+  f.send('\x07\x15');
+  for(let i=0;i<9;i++)f.send('item'+i+'\x06');
+  return response('',{stopReason:'error'});
+ }]);
+ f.send('initial\r');
+ await f.idle();
+ assert.deepEqual(snapshots,[...proposals,'literal\x14\x06','safe']);
+ assert.equal(f.ui.editor.text,'item8');
+ assert.match(f.screen(),/Queue full/);
+ assert.deepEqual(f.users(),[['initial']]);
+ const records=await f.archiveStore.readArchive(f.ui.runId);
+ assert.doesNotMatch(JSON.stringify(records),/item0|shot\.png|literal|skill:demo/);
+});
+
+test('TURN/1 D1 · approval owns input and a denied read halts automatic follow-ups',async t=>{
+ const f=await interactive(t);
+ f.faux.setResponses([
+  ()=>{
+   f.send('queued\x06draft');
+   return response(call('read',{path:'marker.txt'},{id:'strict-read'}),{stopReason:'tool_calls'});
+  },
+  response('declined')
+ ]);
+ f.send('initial\r');
+ await wait(()=>!!f.ui.approval);
+ f.send('\x06\x14\x02');
+ assert.equal(f.ui.editor.text,'draft');
+ assert.equal(f.ui.approval!.choice,0);
+ f.send('\r');
+ await f.idle();
+ assert.deepEqual(f.users(),[['initial'],['initial']]);
+ assert.equal(f.ui.editor.text,'draft');
+ const records=await f.archiveStore.readArchive(f.ui.runId);
+ assert.match(JSON.stringify(records),/approval_denied/);
+ assert.doesNotMatch(JSON.stringify(records),/must-not-read|queued|draft/);
+ f.send('\x02');
+ assert.match(f.ui.overlay!.lines.join(' '),/Held follow-up .*tool error.*queued/);
+});
+
+test('TURN/1 D1 · scoped tasks retain busy drafts and explicit exit discards pending work',async t=>{
+ const f=await interactive(t);
+ f.faux.setResponses([
+  ()=>{f.send('draft\x06\x14');return response('restricted');},
+  ()=>{f.send('never\x06\x04');return response('stop');}
+ ]);
+ f.send('Compare local a.md with https://example.org/page\r');
+ await f.idle();
+ assert.match(f.screen(),/Unavailable here: use idle Enter/);
+ assert.equal(f.ui.editor.text,'draft');
+ f.send('\x15ordinary\r');
+ await f.ui.closed;
+ assert.equal(f.users().length,2);
+ assert.doesNotMatch(JSON.stringify(f.users()),/never|draft/);
 });

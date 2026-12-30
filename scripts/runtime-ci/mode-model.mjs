@@ -22,3 +22,18 @@ child.execFile=intercept;
 syncBuiltinESMExports();
 
 await import("./mcp-tui-model.mjs");
+
+// Let the PTY observe a real in-flight exchange and enqueue before its SSE
+// reply. The underlying offline fixture proposes a read that must be skipped.
+const offline=globalThis.fetch;
+const {existsSync,writeFileSync}=await import("node:fs");
+const {setTimeout:pause}=await import("node:timers/promises");
+globalThis.fetch=async(url,init)=>{
+  if(JSON.parse(init.body).messages.at(-1).content==="Read marker original"){
+    const gate=process.env.PAN_TURN_GATE;
+    writeFileSync(gate+".started","");
+    for(let i=0;i<1500&&!existsSync(gate);i++)await pause(10,undefined,{signal:init.signal});
+    if(!existsSync(gate))throw Error("turn fixture timed out");
+  }
+  return offline(url,init);
+};

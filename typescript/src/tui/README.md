@@ -45,3 +45,5 @@ Tab in review captures only the indicated [document](../input/README.md), Ctrl-N
 ## Screenshot review
 
 [image-review.ts](image-review.ts) runs in the interactive workspace. A leading absolute screenshot path and question open a review. Tab or Ctrl-O authorizes local capture. Enter on the last preview page submits the in-memory snapshot. Ctrl-G aborts capture and returns to the draft. The terminal, provider and logs outside Pan can retain content. Use [the package guide](../../README.md#ask-about-a-screenshot) for an example.
+
+[Busy input](../../README.md#steer-or-queue-a-follow-up) lives in the daily composer. Ctrl-T adds a user message to an active task and Ctrl-F schedules an ordinary task after successful settlement. Ctrl-B opens the local queue and can restore a held item. Pending items stay out of prompt history, copy of the conversation, and archives. A successful steering exchange records `user.steered`. A planned call skipped before its start event records `tool.skipped`. If redirection arrives during start logging, the recorded settlement carries the `steered` error with no effect.

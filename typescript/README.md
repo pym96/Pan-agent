@@ -226,6 +226,16 @@ At **Write a task.** in the TUI, type `Create hello.txt containing Hello from Pa
 
 In a project, workspace defaults to the current directory, and archives to `~/.pan-agent/archives`. Override them with `--workspace DIR` and `--memory-root DIR`; the directories must be disjoint. The interactive CLI uses the native workspace sandbox by default and checks its enforcement before the model runs. Review the approval for a new file. Trusted-local mode grants host-user tool authority and enables configured retrieval when explicitly selected with `--trusted-local`. Use a practice directory for your first task.
 
+## Steer or queue a follow-up
+
+While Pan works, type a plain-text draft. **Enter** leaves a busy draft in place. Choose when Pan should use it.
+
+- **Ctrl-T · Steer** changes the current task. For example, type `Only inspect the tests` and press Ctrl-T. The current model call or tool can finish. Pan skips remaining planned calls and sends your instructions in order on the next model call, within the same budget and permissions. A steer cannot undo earlier effects.
+- **Ctrl-F · Follow-up** queues a separate task, such as `Summarize the remaining risks`. Pan starts these in order once the previous task completes and seals its archive. Each uses the same conversation, normal tool checks and a fresh task budget. Both actions may incur provider charges.
+- **Ctrl-B** shows the queue. When idle, `:queue` also works. After cancellation, an error, a limit or a missed steer, Pan holds remaining items for manual review. With an empty idle draft, press Ctrl-B inside the queue to restore the first held item. Inspect `:details` and prior effects before sending again. A failed response can leave delivery uncertain.
+
+The queue holds up to eight items of 8 KiB each in this terminal. Exiting discards it. Requests that run are archived. Approval prompts retain their normal controls. Submit commands, attachments, screenshots, skill reviews, scoped repository questions, full-access browser requests and manual host fallback tasks with idle Enter. Use Ctrl-G to leave safe paste mode before choosing when to send.
+
 ## Inspect and replay
 
 Drag over visible output and use your terminal’s Copy shortcut. Press **Ctrl-Y** for the complete conversation, including retained tool results and errors. Inside a view such as `:details` or `:replay RUN_ID`, Ctrl-Y copies that view. You can also type `:copy` from the composer. Pan requests clipboard access through the terminal (OSC 52) and shows the path to a private UTF-8 text file. Open that file on the machine running Pan if your terminal ignores the request or the output exceeds 72 KiB. Remove the file when finished.

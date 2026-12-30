@@ -398,3 +398,58 @@ async function limitedSession(
 		},
 	});
 }
+
+test("TURN/1 S1 · steer before a batch, after a tool starts, or after a text answer", async () => {
+ for (const when of ["model", "tool", "start event", "text"]) {
+  const pending: string[] = [];
+  const redirect = () => pending.push("first change", "second change");
+  const starts: string[] = [];
+  const {adapter, faux} = fauxAdapter();
+  const tool: AgentTool = {
+   name:"record", description:"record", parameters:stringParameters, validate:validateFixtureArguments,
+   async execute({toolCallId}) {
+    starts.push(toolCallId);
+    if(when==="tool")redirect();
+    return {content:[{type:"text",text:"done"}]};
+   }
+  };
+  faux.setResponses([
+   () => {
+    if(when==="model"||when==="text")redirect();
+    if(when==="text")return panResponse("old answer");
+    return panResponse(["a","b"].map(id=>panCall("record",{value:id},{id})),{stopReason:"tool_calls"});
+   },
+   panResponse("updated")
+  ]);
+  const archiveStore = await RunArchiveStore.open(join(await root(),"memory"));
+  const session = new GeneralAgentSession({
+   kernel:"native",adapter,tools:[tool],systemPrompt:"test",
+   memory:{archiveStore,runbook:async()=>({content:"test",revision:TEST_RUNBOOK_REVISION})},
+   onObservation(event){
+    if(when==="start event"&&event.type==="tool.started")redirect();
+   }
+  });
+  try {
+   const result=await session.runTask("initial",undefined,{pending,acknowledge:n=>pending.splice(0,n)});
+   assert.equal(result.status,"completed",when);
+   assert.equal(result.finalText,"updated");
+   assert.equal(result.modelCalls,2);
+   assert.deepEqual(starts,when==="tool"?["a"]:[]);
+   assert.deepEqual(pending,[]);
+   const requests=faux.state.requests;
+   const messages=requests[1]!.context.messages;
+   const users=semanticHistory(messages.filter(m=>m.role==="user"));
+   assert.deepEqual(users,["initial","first change","second change"].map(text=>({role:"user",text})));
+   const results=messages.filter(m=>m.role==="tool_result");
+   assert.deepEqual(results.map(m=>m.toolCallId),when==="text"?[]:["a","b"]);
+   for(const result of results.slice(starts.length)){
+    assert.equal(result.outcome?.effect,"none");
+    assert.equal(result.outcome?.kind==="failure"&&result.outcome.code,"steered");
+   }
+   const records=await archiveStore.readArchive(result.runId);
+   assert.equal(records.filter(e=>e.type==="user.steered").length,1);
+   assert.equal(records.filter(e=>e.type==="tool.started").length,when==="start event"?1:starts.length);
+   assert.equal(records.filter(e=>e.type==="tool.skipped").length,when==="text"?0:when==="model"?2:1);
+  } finally {await session.close();}
+ }
+});

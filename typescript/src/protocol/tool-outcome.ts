@@ -23,6 +23,7 @@ const errors = {
   shell_exit: ["execution", "check_command", "Command exited unsuccessfully."],
   shell_timeout: ["execution", "check_command", "Command timed out."],
   shell_failed: ["execution", "check_command", "Shell execution failed."],
+  steered: ["execution", "stop", "Skipped before execution. Follow the new user instruction."],
   cancelled: ["execution", "stop", "Operation cancelled."],
   synthetic_dns: ["policy", "ask_operator", "Synthetic DNS blocked. Check DNS, the macOS VPN route or trusted proxy, or supply the document."],
   proxy_failed: ["transport", "check_connection", "Trusted proxy failed. Check the local HTTPS proxy and port."],

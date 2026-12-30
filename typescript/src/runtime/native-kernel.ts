@@ -95,6 +95,7 @@ export class NativeKernel implements AgentKernel {
 		this.messages = [...(options.initialMessages ?? [])];
 	}
 
+	get checkpointed(): boolean { return !!this.checkpoint; }
 	get isRunning(): boolean { return this.running; }
 	get contextMessageCount(): number { return this.messages.length; }
 
@@ -151,6 +152,11 @@ export class NativeKernel implements AgentKernel {
 		let usage = restored?.usage ?? EMPTY_USAGE;
 		// Image turns have a single exchange and never enter resumable history.
         const messages: Message[] = request.image ? [] : this.messages;
+        const steering = request.image || restored || this.checkpoint ? undefined : request.steering;
+        const hasSteer = () => !!steering?.pending.length;
+        const historyStart = messages.length;
+        let firstResponse = false;
+        let batch: ToolCall[] = [], paired = 0;
         const tools = request.image ? [] : this.taskTools(request);
 		let finalText = "";
 		const terminal = (status: KernelRunResult["status"], reason: string): KernelRunResult => ({
@@ -167,6 +173,13 @@ export class NativeKernel implements AgentKernel {
         const recovery = (request.publicReadTask ?? request.toolNames?.includes("web_fetch")) ? taskRecovery(controller.signal) : undefined;
         let blocked = false, progress = false, waitingForProgress = false;
         const settle = async (call: ToolCall, reused?: ToolResultMessage) => {
+            if (!reused && hasSteer()) {
+                messages.push(this.errorResult(call, "steered"));
+                paired++;
+                await request.onObservation({type:"tool.skipped", runId:request.runId, toolCallId:call.id,
+                    toolName:call.name, reason:"steered"});
+                return;
+            }
             if (!reused) {
                 await request.onObservation({type:"tool.started",runId:request.runId,toolCallId:call.id,toolName:call.name,arguments:call.name === "open_url" ? {url:"[private destination]"} : call.name === "web_fetch" ? {url:"[see settled source]"} : call.arguments});
                 if (controller.signal.aborted) throw new Error("operator_cancelled");
@@ -174,13 +187,16 @@ export class NativeKernel implements AgentKernel {
             await admission.check();
             // Keep every admitted call paired, even within a batch. After a
             // skipped read the provider gets one chance to answer or move on.
-            const skip = !reused && recovery?.blocked(call);
-            const result = reused ?? (skip ? {...this.errorResult(call,"repeated_read"),details:{webRead:{attempts:0,sent:0}}}
+            // The start observation and admission barrier can both yield to input.
+            const redirected = !reused && hasSteer();
+            const skip = !reused && !redirected && recovery?.blocked(call);
+            const result = reused ?? (redirected ? this.errorResult(call, "steered") : skip ? {...this.errorResult(call,"repeated_read"),details:{webRead:{attempts:0,sent:0}}}
                 : await this.executeTool(call, controller.signal, tools));
             if (skip) blocked = true;
-            else if (recovery?.settled(call,result)) progress = true;
+            else if (!redirected && recovery?.settled(call,result)) progress = true;
             await this.checkpoint?.settled?.(result);
             messages.push(result);
+            paired++;
             if (!reused) {
                 // Keep web arguments redacted. Only a validated body can seed a
                 // reference in the view, including the default first page.
@@ -222,6 +238,13 @@ export class NativeKernel implements AgentKernel {
 				await request.onObservation({ type: "model.turn_started", runId: request.runId, turn });
 				if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
 				await admission.check();
+				if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
+				// Snapshot after all admission awaits. Leave pending input recoverable on failure.
+				const texts = steering ? [...steering.pending] : [];
+				const additions: Message[] = texts.map(text => ({
+					role:"user", timestamp:Date.now(), content:[{type:"text", text}],
+				}));
+				const context = [...messages, ...additions];
 				let outcome: ModelOutcome;
 				let progressOpen = true;
 				try {
@@ -230,7 +253,7 @@ export class NativeKernel implements AgentKernel {
                         ...(request.image ? {isolated:true} : {}),
 						context: {
 							systemPrompt: request.systemPrompt,
-							messages: [...messages],
+							messages: context,
 							tools: tools.map(describeAgentTool),
 						},
 						...(!request.image && request.onProgress ? { onProgress: (delta: import("../protocol/model-adapter-contract.ts").ModelTextDelta) => {
@@ -264,7 +287,7 @@ export class NativeKernel implements AgentKernel {
                 usage = addUsage(usage, outcome.usage);
 
 				try {
-					validateModelOutcome(outcome, messages);
+					validateModelOutcome(outcome, context);
                     if (request.image) {
                         if (outcome.kind==="response" && toolCalls(outcome.message).length)
                             throw Error("image_tools_disabled");
@@ -294,17 +317,28 @@ export class NativeKernel implements AgentKernel {
 					);
 				}
 
+				firstResponse = true;
+				messages.push(...additions, outcome.message);
+				batch = toolCalls(outcome.message);
+				paired = 0;
+				if (texts.length) {
+					await request.onObservation({type:"user.steered", runId:request.runId, turn, texts});
+					steering!.acknowledge(texts.length);
+				}
 				finalText = assistantPublicText(outcome.message);
-				messages.push(outcome.message);
 				await this.observeModelSettlement(request, turn, outcome, outcome.stopReason, finalText);
 				if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
 				if (outcome.stopReason === "length") return terminal("incomplete", "model_output_length");
 
-				const calls = toolCalls(outcome.message);
-				if (calls.length === 0) return terminal("completed", "assistant_completed");
+				const calls = batch;
+				if (calls.length === 0) {
+					if (hasSteer()) continue;
+					return terminal("completed", "assistant_completed");
+				}
 				const toolTicket = await admission.admit("tools",calls.length);
                 if (!toolTicket) {
-					messages.pop();
+					// Keep interactive provider history aligned even when a batch is over budget.
+					if (!steering) { messages.pop(); batch = []; }
 					return terminal("incomplete", "step_limit");
 				}
 				
@@ -331,6 +365,10 @@ export class NativeKernel implements AgentKernel {
 			if (controller.signal.aborted) return terminal("cancelled", "operator_cancelled");
 			return terminal("model_error", request.image ? "image_request_failed" : errorText(error));
 		} finally {
+			// A failed first interactive exchange must not silently replay on a later task.
+			if (steering && !firstResponse) messages.length = historyStart;
+			// Cancellation can interrupt a batch with calls still waiting for their paired result.
+			if (steering) for (const call of batch.slice(paired)) messages.push(this.errorResult(call, "cancelled"));
 			this.running = false;
 			this.activeController = undefined;
 			this.settleIdle?.();
