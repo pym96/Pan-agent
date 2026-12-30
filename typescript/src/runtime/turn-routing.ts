@@ -14,30 +14,57 @@ const prompt = [
  'Reply with exactly one lowercase label: steer, follow_up or ambiguous.'
 ].join(' ');
 
-// Recognize timing at the beginning of an instruction only. Check the WHOLE
-// input for conflicts before accepting a deferred prefix or provider label.
-const later = /(?:完成|做完|结束|搞定|处理完|跑完|弄完)(?:之|以)?后|接下来|下一(?:步|个任务)|稍后|之后再|然后再|等.{0,20}完|\b(?:after|once|when|then|later|next|afterwards|follow[ -]?up|queue|defer)\b/i;
-const correction = /不|别|勿|停|禁止|取消|撤销|中止|中断|先|暂缓|等等|等一下|现在|立刻|立即|马上|改为|改成|改用|换成|纠正|只读|\b(?:no|not|never|wait|stop|hold|halt|pause|cancel|abort|interrupt|avoid|skip|instead|actually|correction|only|undo|immediately|now|change|switch|before|first|rather|without|[a-z]+n't)\b/i;
-const immediate = /^(?:请|麻烦)?(?:先(?:别|不要|不许|停止|暂停|等等|停下)|不要|别再|别动|禁止|暂停|取消|停止|立刻|马上|现在|改为|改成|改用|换成|纠正|等一下)|^(?:please\s+)?(?:don't|do not|stop|pause|hold on|cancel|abort|never|instead|switch to|actually,|wait\b|now[, ])\b/i;
-const deferredChinese = /^(?:请|麻烦)?(?:等.{0,20}?(?:完成|结束|做完|跑完|处理完)|(?:当前任务|这一步|这个任务)?(?:完成|做完|结束|搞定|处理完|跑完|弄完)(?:之|以)?后|接下来|下一(?:步|个任务)|稍后|之后再|然后再)[, ]*(?:再)?\S/;
-const deferredEnglish = /^(?:please\s+)?(?:after(?:wards| (?:this|that|you|the (?:current )?task)(?: (?:is )?(?:finishes|ends|complete|done|finished|finish))?)|(?:when|once) (?:you(?:'re| are)?|this(?: is)?|the (?:current )?task(?: is)?) (?:done|finish|finishes|complete|completed)|next|then|later|as a follow[- ]up)[, ]+\S/i;
+// A timing preface applies to one request. Strip only that preface and
+// its separator, so a second clause can't inherit permission to defer.
+const deferredChinese = /^(?:请|麻烦)?(?:等[^,;。!?\n]{0,20}?(?:完成|结束|做完|跑完|处理完)(?:之?后)?|(?:当前任务|这一步|这个任务)?(?:完成|做完|结束|搞定|处理完|跑完|弄完)(?:之|以)?后|接下来|下一(?:步|个任务)|稍后|之后再|然后再) *,? *(?:再)?/;
+const deferredEnglish = /^(?:please )?(?:after(?:wards| (?:this|that|you|the (?:current )?task)(?: (?:is )?(?:finishes|ends|complete|done|finished|finish))?)|(?:when|once) (?:you(?:'re| are)?|this(?: is)?|the (?:current )?task(?: is)?) (?:done|finish|finishes|complete|completed)|next|then|later|as a follow[- ]up)\b(?: *, *| +|$)/i;
 
-function normalize(text:string) {
- return text.normalize('NFKC').replace(/’/g,"'").trim().replace(/\s+/g,' ');
+const timing = /(?:完成|做完|结束|搞定|处理完|跑完|弄完)(?:之|以)?后|接下来|下一(?:步|个任务)|稍后|之后再|然后再|排队|等.{0,20}完|\b(?:after|once|when|then|later|next|afterwards|follow[ -]?up|queue|defer)\b/i;
+const immediate = /^(?:请|麻烦)?(?:先)?(?:别|不(?:要|许|能)|停止|暂停|等等|停下|禁止|取消|终止|中止|中断|冻结|只读|立刻|立即|马上|现在|改为|改成|改用|换成|纠正|等一下)|^(?:please )?(?:don't|do not|stop|pause|hold on|hold off|halt|freeze|cancel|abort|never|instead|switch to|wait|now)\b/i;
+const correction = /不|别|勿|停|禁止|取消|撤销|终止|中止|中断|冻结|先|暂缓|等等|等一下|现在|立刻|立即|马上|改为|改成|改用|换成|纠正|只读|\b(?:no|not|never|wait|stop|hold|halt|freeze|suspend|terminate|pause|cancel|abort|interrupt|avoid|skip|instead|actually|correction|only|undo|immediately|now|right away|change|switch|before|first|rather|without|[a-z]+n't)\b/i;
+const negatedTiming = /(?:不|别|勿|禁止|取消).*(?:等|排队|推迟|延后|稍后|之后再)|\b(?:not|never|cancel|[a-z]+n't)\b.*\b(?:queue|wait|defer|delay|later|postpone|follow[ -]?up)\b/i;
+// A second time window can occur without punctuation. In contrast, the
+// object of a restriction can itself be “the next command”.
+const anotherWindow = /(?:完成|做完|结束|处理完)后再|稍后|接下来(?!的)|之后再|\b(?:later|afterwards|after this|when you finish|once you finish|follow[ -]?up|defer)\b/i;
+const retraction = /作废|无效|收回|撤回|作罢|忽略|算了|撤销|废除|取消.{0,5}(?:指令|请求)|\b(?:withdraw\w*|retract\w*|rescind\w*|revoke\w*|void\w*|disregard|ignore|discard|forget|scratch that|never mind|nevermind|cancelled|canceled)\b/i;
+const quotation = /["\x60“”‘「」『』《》]|(?<![a-z])'|'(?![a-z])|示例|举例|例子|假如|如果|\b(?:example|suppose|hypothetically|if|quoted?)\b/i;
+const additionalClause = /[\n,;:。!?()—]|\.(?=\s|[^\x00-\x7f])|但是?|不过|同时|而且|并且|然而|另外|接着|然后|\b(?:and|but|however|while|except|although|whereas|yet another|then|or)\b/i;
+
+function timingIntent(text:string,suggestion?:Intent):Intent|undefined {
+ const value=text.normalize('NFKC').replace(/’/g,"'").trim().replace(/[^\S\n]+/g,' ');
+ const prefix=deferredChinese.exec(value)??deferredEnglish.exec(value);
+ const request=value.slice(prefix?.[0].length??0).replace(/[.!。?]+$/,'').trim();
+ const hasTiming=!!prefix||timing.test(value);
+ const restricted=correction.test(value);
+ const multiple=additionalClause.test(request);
+ if(!request||quotation.test(value)||retraction.test(value)||negatedTiming.test(value))return 'ambiguous';
+ if(hasTiming&&value.endsWith('?')||multiple&&(hasTiming||restricted))return 'ambiguous';
+
+ // A direct restriction can describe the next operation or a deadline
+ // without requesting a second task ("Stop before the next tool call").
+ if(!prefix&&!value.endsWith('?')&&immediate.test(value)){
+  return anotherWindow.test(value)?'ambiguous':'steer';
+ }
+
+ // Local and provider deferral share exactly the same scope check.
+ if(hasTiming&&restricted)return 'ambiguous';
+ if(prefix||suggestion==='follow_up'){
+  return restricted||multiple?'ambiguous':'follow_up';
+ }
+ return suggestion;
 }
 
 export function localIntent(text:string):Intent|undefined {
- const value=normalize(text);
- if(later.test(value)&&correction.test(value))return 'ambiguous';
- if(/[?？]/.test(value)||/^(?:["'“‘]|如果|假如|if\b)/i.test(value))return;
- if(immediate.test(value))return 'steer';
- if((deferredChinese.test(value)||deferredEnglish.test(value))&&!correction.test(value))return 'follow_up';
+ return timingIntent(text);
 }
 
 // Private input has no reliable universal syntax. Reject common credential
 // and control formats before constructing any auxiliary provider request.
 export function privateInput(text:string):boolean {
- return /[\p{Cf}\p{Cs}]|[^\S\t\n ]|[\x00-\x08\x0b-\x1f\x7f-\x9f]|(?:^|[^a-z0-9])(?:sk[-_]|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[\w-]{4,}|bearer\s+\S|(?:api[ _-]?key|password|passwd|secret|credential|authorization|token|密钥|密码|令牌)[\w-]{0,64}["']?\s*[:=：]\s*\S|private key|https?:\/\/[^/\s]+@/iu.test(text);
+ // Userinfo belongs to the URI authority, independent of the scheme.
+ // Inspect the full value before any truncation can hide the @ delimiter.
+ if(/\/\/[^\s/?#@]+@/u.test(text.normalize('NFKC')))return true;
+ return /[\p{Cf}\p{Cs}]|[^\S\t\n ]|[\x00-\x08\x0b-\x1f\x7f-\x9f]|(?:^|[^a-z0-9])(?:sk[-_]|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[\w-]{4,}|bearer\s+\S|(?:api[ _-]?key|password|passwd|secret|credential|authorization|token|密钥|密码|令牌)[\w-]{0,64}["']?\s*[:=：]\s*\S|private key/iu.test(text);
 }
 
 // Mentioning credentials in an instruction is valid. Leave its timing to
@@ -148,8 +175,10 @@ export class TurnRouting {
     if(outcome.kind!=='response'||outcome.stopReason!=='stop')return;
     const part=outcome.message.content[0];
     const label=part?.type==='text'&&outcome.message.content.length===1?part.text.trim():'';
-    if(label==='steer'||label==='follow_up'&&!correction.test(normalize(text)))choice=label;
-    else reason=label==='ambiguous'||label==='follow_up'?'Unsure':'Invalid';
+    if(label!=='steer'&&label!=='follow_up'&&label!=='ambiguous'){reason='Invalid';return;}
+    const intent=timingIntent(text,label);
+    if(intent==='steer'||intent==='follow_up')choice=intent;
+    else reason='Unsure';
    } finally {
     clearTimeout(timer);
     this.inFlight--;

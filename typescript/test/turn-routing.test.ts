@@ -6,7 +6,7 @@ import type {ModelAdapter, ModelExchangeRequest} from '../src/protocol/model-ada
 import {PanKimiModelAdapter} from '../src/providers/kimi/pan-kimi-model-adapter.ts';
 import {PanDeepSeekModelAdapter} from '../src/providers/deepseek/pan-deepseek-model-adapter.ts';
 import {NativeKernel} from '../src/runtime/native-kernel.ts';
-import {localIntent, TurnRouting, type Intent} from '../src/runtime/turn-routing.ts';
+import {localIntent, privateInput, TurnRouting, type Intent} from '../src/runtime/turn-routing.ts';
 import {response} from './pan-fixture.ts';
 
 function deferred<T>(){
@@ -47,13 +47,13 @@ test('ROUTE/1 E1 bilingual local rules only',()=>{
  }),0);
 });
 
-async function harness(exchange:ModelAdapter['exchange']){
+async function harness(exchange:ModelAdapter['exchange'],task='Investigate duplicate checkout'){
  let observed:Intent|undefined;
  const router=new TurnRouting(choice=>{if(choice!=='dismiss')observed=choice;},()=>{});
  const adapter:ModelAdapter={providerId:'stub',modelId:'stub',reasoningLevel:'off',
   exchange:async()=>{throw Error('unexpected primary request');},forkIsolated:()=>({...adapter,exchange})};
  const ledger=new BudgetLedger();
- router.open({adapter,signal:new AbortController().signal,task:'Investigate duplicate checkout',
+ router.open({adapter,signal:new AbortController().signal,task,
   admission:await ledger.begin('test',limits),maxTurns:12,charge:()=>{}});
  return {router,ledger,observed:()=>observed};
 }
@@ -182,4 +182,59 @@ test('ROUTE/1 I1 G1 Kimi legacy/K3 and DeepSeek overlap primary and isolated exc
   assert.deepEqual(requests[2]!.messages.at(-1),{role:'user',content:'Check idempotency'});
   await kernel.close();
  }
+});
+
+test('ROUTE/1 D1 repair · one timing cue cannot authorize multiple clauses, quoted or retracted instructions',async()=>{
+ const probes=[
+  '完成后再运行测试，但当前请终止所有写入。','After this finishes, summarize the risks. Freeze all writes right away.',
+  '补充说明：完成后再运行测试，但当前请终止所有写入。','One detail: After this finishes, summarize the risks. Freeze all writes right away.',
+  '接下来帮我写文档这条指令作废。','“完成后再运行测试”是个例子。','The phrase “next, run the tests” is just a sample.',
+  '完成后再更新文档\n锁住这次部署','After this finishes, add notes — freeze the rollout.',
+  'Next, build a report but suspend this deployment','接下来加上测试同时终止当前流程',
+  'I withdraw my request to summarize later','完成后再更新文档的请求收回','The next task has been rescinded',
+  'Do not queue anything after this finishes.', '别等完成后再运行测试。', "Don't do that later", '不要稍后执行',
+  'After this finishes, run tests and halt all writes immediately','完成后再更新，立刻冻结变更',
+  'Summarize the risks. Lock the workspace.', '总结剩余的风险，锁定工作区。'
+ ];
+ const unsafe:string[]=[];
+ for(const text of probes){
+  const f=await harness(async()=>response('follow_up'));
+  f.router.submit(text,'model');
+  await tick();
+  if(f.observed()!==undefined||!f.router.barrier||f.router.pending!==text)unsafe.push(text);
+  f.router.choose('steer');
+  if(f.observed()!=='steer')unsafe.push('override unavailable: '+text);
+  f.router.close();
+ }
+ assert.deepEqual(unsafe,[]);
+});
+
+test('ROUTE/1 D1 repair · unambiguous restrictions and ordinary later work remain automatic',()=>{
+ for(const text of [
+  'Do not execute the next command.', 'Stop before the next tool call.', 'Never modify files after validation.',
+  'Please freeze the current deployment','先别执行下一步','暂停接下来的命令','只读检查这个文件','立即终止写入'
+ ])assert.equal(localIntent(text),'steer',text);
+ for(const text of ['After this finishes, summarize the risks.', 'Next, please update README.md','完成后，再运行单测。','接下来帮我写一份文档！'])
+  assert.equal(localIntent(text),'follow_up',text);
+});
+
+test('ROUTE/1 D1 repair · URI authority credentials stay out of both auxiliary fields before truncation',async()=>{
+ const exposed:string[]=[];
+ for(const uri of [
+  'postgresql://demo:synthetic@db.test/name','git+ssh://demo:synthetic@host.test/path',
+  'redis://:synthetic@cache.test','mongodb+srv://demo:a%2Fb@store.test/db',
+  '//demo:synthetic@host.test','custom.v2://demo:synthetic@host.test'
+ ]){
+  for(const place of ['task','draft']){
+   const sensitive='DATABASE_URL='+uri;
+   if(!privateInput(sensitive))exposed.push('userinfo not recognized');
+   const task=place==='task'?'x'.repeat(480)+sensitive:'Audit the workspace';
+   const f=await harness(async()=>{exposed.push(place+' '+uri.split(':')[0]);return response('ambiguous');},task);
+   f.router.submit(place==='draft'?sensitive:'Check the connection','tool');
+   await tick();
+   assert.ok(f.router.barrier);
+   f.router.close();
+  }
+ }
+ assert.deepEqual(exposed,[]);
 });

@@ -632,3 +632,26 @@ test('ROUTE/1 D1 protected drafts, paste tails, commands and limits cannot send'
  assert.equal(calls,0);
  assert.deepEqual(f.users(),[['initial']]);
 });
+
+test('ROUTE/1 D1 repair · mixed scope holds the actual tool boundary until manual steer',async t=>{
+ for(const text of ['完成后再运行测试，但当前请终止所有写入。','Audit the changes. Lock the workspace.']){
+  const f=await interactive(t);
+  let calls=0;
+  f.adapter.forkIsolated=()=>({...f.adapter,exchange:async()=>{calls++;return response('follow_up');}});
+  f.faux.setResponses([
+   ()=>{f.send(text+'\r');return response(call('read',{path:'marker.txt'},{id:'probe'}),{stopReason:'tool_calls'});},
+   response('updated')
+  ]);
+  f.send('initial\r');
+  await wait(()=>f.events.some(e=>e.type==='model.turn_settled'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,text.startsWith('Audit')?1:0);
+  assert.match(f.screen(),/Paused.*(Mixed timing|Unsure)/);
+  assert.ok(!f.events.some(e=>e.type==='tool.started'||e.type==='run.terminal'));
+  f.send('\x14');
+  await f.idle();
+  assert.deepEqual(f.users(),[['initial'],['initial',text]]);
+  assert.equal(f.events.filter(e=>e.type==='tool.skipped').length,1);
+  assert.equal(f.events.filter(e=>e.type==='run.started').length,1);
+ }
+});
