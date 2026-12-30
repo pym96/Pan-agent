@@ -159,7 +159,11 @@ export class NativeKernel implements AgentKernel {
         const routing = steering?.routing;
         routing?.open({task:request.task, signal:controller.signal, adapter:this.adapter,
             admission, maxTurns:this.limits.maxModelTurns, charge:extra=>{usage=addUsage(usage,extra);}});
-        const hasSteer = () => !!steering?.pending.length;
+        const consumeSteer = () => {
+            if (!steering?.pending.length) return false;
+            steering.reserve?.();
+            return true;
+        };
         const historyStart = messages.length;
         let firstResponse = false;
         let batch: ToolCall[] = [], paired = 0;
@@ -183,7 +187,7 @@ export class NativeKernel implements AgentKernel {
             // accounting or decision await can admit another submitted input.
             while (routing?.barrier) await routing.barrier;
             controller.signal.throwIfAborted();
-            if (!reused && hasSteer()) {
+            if (!reused && consumeSteer()) {
                 messages.push(this.errorResult(call, "steered"));
                 paired++;
                 await request.onObservation({type:"tool.skipped", runId:request.runId, toolCallId:call.id,
@@ -200,7 +204,7 @@ export class NativeKernel implements AgentKernel {
             // The start observation and admission barrier can both yield to input.
             while (routing?.barrier) await routing.barrier;
             controller.signal.throwIfAborted();
-            const redirected = !reused && hasSteer();
+            const redirected = !reused && consumeSteer();
             const skip = !reused && !redirected && recovery?.blocked(call);
             const result = reused ?? (redirected ? this.errorResult(call, "steered") : skip ? {...this.errorResult(call,"repeated_read"),details:{webRead:{attempts:0,sent:0}}}
                 : await this.executeTool(call, controller.signal, tools));
@@ -257,6 +261,7 @@ export class NativeKernel implements AgentKernel {
 				controller.signal.throwIfAborted();
 				// Snapshot after all admission awaits. Leave pending input recoverable on failure.
 				const texts = steering ? [...steering.pending] : [];
+				if (texts.length) steering!.reserve?.();
 				const additions: Message[] = texts.map(text => ({
 					role:"user", timestamp:Date.now(), content:[{type:"text", text}],
 				}));
@@ -350,7 +355,7 @@ export class NativeKernel implements AgentKernel {
 				controller.signal.throwIfAborted();
 				const calls = batch;
 				if (calls.length === 0) {
-					if (hasSteer()) continue;
+					if (consumeSteer()) continue;
 					return terminal("completed", "assistant_completed");
 				}
 				const toolTicket = await admission.admit("tools",calls.length);

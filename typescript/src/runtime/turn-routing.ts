@@ -92,12 +92,12 @@ interface Run {
 export class TurnRouting {
  private run?:Run;
  private current?:Pending;
- private readonly decide:(choice:Choice,text:string)=>void;
+ private readonly decide:(choice:Choice,text:string,fallback?:string)=>void;
  private readonly update:()=>void;
  private calls=0;
  private inFlight=0;
  private tokens:number|undefined=0;
- constructor(decide:(choice:Choice,text:string)=>void,update:()=>void){
+ constructor(decide:(choice:Choice,text:string,fallback?:string)=>void,update:()=>void){
   this.decide=decide;
   this.update=update;
  }
@@ -119,12 +119,12 @@ export class TurnRouting {
   this.run=undefined;
   this.choose('dismiss');
  };
- choose(choice:Choice):void {
+ choose(choice:Choice,fallback?:string):void {
   const pending=this.current;
   if(!pending)return;
   this.current=undefined;
   pending.controller.abort();
-  try { this.decide(choice,pending.text); }
+  try { this.decide(choice,pending.text,fallback); }
   finally { pending.release(); }
  }
  submit(text:string,phase:Phase):void {
@@ -132,14 +132,18 @@ export class TurnRouting {
   if(!run||this.current)return;
   const local=localIntent(text);
   if(local==='steer'||local==='follow_up'){this.decide(local,text);return;}
+  // Protect both fields before applying even a local fallback. The
+  // classifier is optional. Explicit handling of private text is not.
+  const guarded=privateInput(text)||privateInput(run.task)||sensitiveTopic.test(text)||sensitiveTopic.test(run.task);
+  if(!guarded){
+   const fallback=local==='ambiguous'?'Mixed timing':!run.adapter.forkIsolated?'Unavailable':
+    this.calls>=4||run.maxTurns!==null&&run.admission.snapshot().modelCalls+1>=run.maxTurns?'Limit':undefined;
+   if(fallback){this.decide('steer',text,fallback);return;}
+  }
   let release!:()=>void;
   const barrier=new Promise<void>(resolve=>{release=resolve;});
   const pending=this.current={text,reason:'Classifying',controller:new AbortController(),barrier,release};
-  if(local==='ambiguous')pending.reason='Mixed timing';
-  else if(privateInput(text)||privateInput(run.task)||sensitiveTopic.test(text)||sensitiveTopic.test(run.task))pending.reason='Private';
-  else if(!run.adapter.forkIsolated)pending.reason='Unavailable';
-  else if(this.calls>=4||run.maxTurns!==null&&run.admission.snapshot().modelCalls+1>=run.maxTurns)
-   pending.reason='Limit';
+  if(guarded)pending.reason='Private';
   else void this.infer(run,pending,phase);
   this.update();
  }
@@ -190,7 +194,7 @@ export class TurnRouting {
   finally {
    if(this.current===pending){
     if(choice)this.choose(choice);
-    else {pending.reason=reason;this.update();}
+    else this.choose('steer',reason);
    }
   }
  }

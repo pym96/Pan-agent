@@ -27,6 +27,8 @@ import type { ApprovalRequest, ApprovalDecision, ApprovalChoice } from '../runti
 const minimumColumns=40;
 const turnHelp=[
  'Busy Enter sends plain text. Pan chooses Steer or Follow-up using timing cues, then may ask your provider (extra cost).',
+ 'Uncertain timing or classification failure defaults to Steer. Private topics can require an explicit choice.',
+ 'Ctrl-B shows pending items. Use Left/Right then Ctrl-T or Ctrl-F to change timing before Pan acts on the message.',
  'While routing, new tools wait. Ctrl-T or Ctrl-F decides the pending item. Ctrl-G dismisses it and resumes work. New typing stays separate.',
  'Up to 4 extra calls per task, within its model budget. Each sends the input, current task excerpt and phase, with a 5s timeout. Never enter secrets.',
  'Busy: Ctrl-T steers this task at its next model call. Work already running may finish. Unstarted calls are skipped.',
@@ -34,6 +36,7 @@ const turnHelp=[
  'Plain text only. Up to 8 items, 8 KiB each. Use idle Enter for commands, restricted tasks, attachments and review.',
  'Ctrl-B or :queue shows the queue. In that view Ctrl-B restores the first held item to an empty idle draft. Check :details before retrying. Exit discards the queue.'
 ];
+type Queued={kind:'steer'|'follow-up';text:string;locked?:boolean;fallback?:string};
 type Held={kind:string;text:string;reason:string};
 function ordinaryText(text:string,mode:TuiOptions["mode"]):boolean {
  return !/^(?:[:]|PAN_AGENT_ATTACHED_TASK_)/.test(text.trimStart()) &&
@@ -172,8 +175,13 @@ export class DailyWorkspace {
  private readonly activities=new Map<Entry,ToolActivity>();
  private activityEntry?:Entry;
  private task='';
- private steers:string[]=[];
- private follows:string[]=[];
+ // One submission order, even if an item changes timing. Selection is
+ // bound to the item itself, never a mutable index or possibly repeated text.
+ private queue:Queued[]=[];
+ private queueChoice?:Queued;
+ private get steers(){return this.queue.filter(item=>item.kind==='steer');}
+ private get follows(){return this.queue.filter(item=>item.kind==='follow-up');}
+ private reserveSteers():void {for(const item of this.steers)item.locked=true;}
  private held:Held[]=[];
  private following=false;
  private interactive=false;
@@ -214,7 +222,7 @@ export class DailyWorkspace {
   // A running tool may reach its consent prompt after Enter. Never let
   // pending decision keys act on a consent prompt or the reverse.
   while(this.routing?.barrier)await this.routing.barrier;
-  if(this.steers.length)return {requestId:request.requestId,decision:'deny'};
+  if(this.steers.length){this.reserveSteers();return {requestId:request.requestId,decision:'deny'};}
   if(this.closing||this.phase==='cancelling'||signal.aborted)return Promise.resolve({requestId:request.requestId,decision:'deny'});
   this.copyReceipt=undefined;const previous=this.overlay,focus=this.focus;
   const choices:ApprovalChoice[]=this.options.mode!=='strict'&&request.tool==='bash'&&request.reason!=='sandbox_fixed_container'&&request.reason!=='host_fallback_operation'?['deny','allow-once','trust-shell']:['deny','allow-once'];
@@ -377,6 +385,11 @@ export class DailyWorkspace {
    this.routing.choose(key.name==='t'?'steer':'follow_up');
    return;
   }
+  if(this.overlay&&this.overlay===this.queueView&&this.supported()&&!this.routing?.pending&&
+    (turnKey||key.name==='left'||key.name==='right')){
+   this.adjustQueue(key.name!);
+   return;
+  }
   if(this.routing?.pending&&!this.overlay&&!this.picker){
    if(!this.supported()||this.pasteFrame||this.barrier)return;
    if(key.ctrl&&['t','f','g'].includes(key.name??'')){
@@ -440,17 +453,44 @@ export class DailyWorkspace {
   });
   void this.skillReview.start();
  }
+ private get editable():Queued[] {
+  return this.phase==='running'&&this.routing?.active&&!this.routing.pending?this.queue.filter(item=>!item.locked):[];
+ }
+ private adjustQueue(key:string):void {
+  const items=this.editable;
+  const index=this.queueChoice?items.indexOf(this.queueChoice):-1;
+  this.barrier=true;
+  this.queueView!.offset=0;
+  if(key==='left'||key==='right'){
+   this.queueChoice=index<0?items.at(-1):items[(index+(key==='left'?-1:1)+items.length)%items.length];
+  }else if(index>=0){
+   const item=items[index]!;
+   item.kind=key==='t'?'steer':'follow-up';
+   item.fallback=undefined;
+   this.focus=this.queueView!.focus;
+   this.overlay=this.queueView=undefined;
+  }
+  this.draw();
+ }
  private queueLines():string[] {
   const items=[
    ...(this.routing?.pending?[this.routing.reason+' · '+terminalText(this.routing.pending)]:[]),
    ...this.held.map(item=>'Held '+item.kind+' ('+item.reason+') · '+terminalText(item.text)),
-   ...this.steers.map(text=>'Pending steer · '+terminalText(text)),
-   ...this.follows.map((text,i)=>(this.following&&i===0?'Running':'Pending')+' follow-up · '+terminalText(text))
+   ...this.queue.map(item=>(item.locked?'In use':'Pending')+' '+item.kind+' · '+terminalText(item.text))
   ];
+  const editable=this.editable;
+  if(editable.length){
+   const index=this.queueChoice?editable.indexOf(this.queueChoice):-1;
+   const chosen=editable[index];
+   if(chosen)items.unshift('Left/Right · Ctrl-T Steer Ctrl-F Next',
+    '> '+(index+1)+'/'+editable.length+' '+chosen.kind+' · '+terminalText(chosen.text));
+   else items.unshift('Left/Right to select a pending item');
+  }
   return [...(items.length?items:['Empty']),...(this.routing?.accounting?[this.routing.accounting]:[]),...turnHelp];
  }
  private showQueue():void {
   this.barrier=true;
+  this.queueChoice=this.editable.at(-1);
   this.overlay=this.queueView={title:'Task queue · Ctrl-G close',lines:this.queueLines(),offset:0,focus:this.focus};
   this.draw();
  }
@@ -469,7 +509,7 @@ export class DailyWorkspace {
   this.draw();
  }
  private get queueFull():boolean {
-  return this.held.length+this.steers.length+this.follows.length>=8;
+  return this.held.length+this.queue.length>=8;
  }
  private enqueue(steer?:boolean):void {
   const text=this.editor.text;
@@ -486,18 +526,18 @@ export class DailyWorkspace {
    if(this.historyIndex!==undefined)this.restoreHistory();
    this.turnError='';
    if(steer===undefined){this.routing!.submit(text,this.routePhase);return;}
-   (steer?this.steers:this.follows).push(text);
+   this.queue.push({kind:steer?'steer':'follow-up',text});
   }
   this.draw();
  }
- private routed(choice:'steer'|'follow_up'|'dismiss',text:string):void {
+ private routed(choice:'steer'|'follow_up'|'dismiss',text:string,fallback?:string):void {
   if(choice==='dismiss'){
    const restore=!this.editor.text&&!this.selected.length&&this.historyIndex===undefined;
    if(restore)this.editor.insert(text);
    else this.held.push({kind:'draft',text,reason:'dismissed'});
    this.turnError=restore?'Dismissed · draft restored':'Dismissed · Ctrl-B to recover';
   }else{
-   (choice==='steer'?this.steers:this.follows).push(text);
+   this.queue.push({kind:choice==='steer'?'steer':'follow-up',text,fallback});
    this.turnError='';
   }
   this.draw();
@@ -505,6 +545,8 @@ export class DailyWorkspace {
  private routeHint():string {
   if(this.phase!=='running'||!this.interactive)return '';
   if(this.routing?.pending)return fitLine('Paused | '+this.routing.reason+' | '+terminalText(this.routing.pending),39);
+  const last=this.queue.at(-1);
+  if(last?.fallback&&!last.locked)return 'Steer · '+last.fallback+' · Ctrl-B timing';
   return this.routing?.active?'Enter sends · may use paid model':'Starting task';
  }
  private queueHint():string {
@@ -550,12 +592,13 @@ export class DailyWorkspace {
   let prepared:string;try{prepared=prepareAttachedTask(text,this.selected);}catch{this.notice='Task preparation denied · draft retained';this.draw();return;}
   this.dispatch(prepared);
  }
- private dispatch(prepared:string,image?:ImageInput,following=false):void {
+ private dispatch(prepared:string,image?:ImageInput,following?:Queued):void {
   const before={text:this.editor.text,caret:this.editor.caret,selected:this.selected,chip:this.chip},admitted=this.history.length;
-  this.following=following;
+  this.queueChoice=undefined;
+  this.following=!!following;
   this.interactive=!!this.options.session.interactiveTurns&&!image&&!this.options.fallback?.status&&ordinaryText(prepared,this.options.mode);
   this.routePhase='model';
-  this.routing=this.interactive?new TurnRouting((choice,text)=>this.routed(choice,text),()=>this.draw()):undefined;
+  this.routing=this.interactive?new TurnRouting((choice,text,fallback)=>this.routed(choice,text,fallback),()=>this.draw()):undefined;
   this.toolFault=false;
   this.turnError='';
   if(!following){
@@ -563,8 +606,18 @@ export class DailyWorkspace {
    if(this.historyIndex!==undefined)this.restoreHistory();
   }
   this.phase='running';this.notice='Running · next draft is not submitted';this.draw();
-  const pending=this.steers;
-  const steering=this.interactive?{pending,routing:this.routing,acknowledge:(count:number)=>{pending.splice(0,count);}}:undefined;
+  const workspace=this;
+  const steering=this.interactive?{
+   routing:this.routing,
+   get pending(){return workspace.steers.map(item=>item.text);},
+   reserve:()=>this.reserveSteers(),
+   acknowledge:(count:number)=>{
+    // Earlier follow-ups can become steers during an exchange. Only
+    // the reserved steers belong to its acknowledgement.
+    const sent=this.steers.filter(item=>item.locked).slice(0,count);
+    this.queue=this.queue.filter(item=>!sent.includes(item));
+   }
+  }:undefined;
   let result:TaskRunResult|undefined;
   void this.options.session.runTask(prepared,image,steering).then(value=>{
    if(image&&value.status==='model_error')this.entries.push({role:'Notice',status:'Attachment request failed',
@@ -581,16 +634,18 @@ export class DailyWorkspace {
    if(this.closing){this.finish();return;}
    const reason=this.phase==='cancelling'?'cancelled':!result?'local error':result.status!=='completed'?result.status:
     !result.archiveSealed?'unsealed':this.toolFault?'tool error':this.steers.length?'steer arrived too late':'';
-   if(following&&result?.status==='completed'&&result.archiveSealed)this.follows.shift();
+   if(following&&result?.status==='completed'&&result.archiveSealed)this.queue=this.queue.filter(item=>item!==following);
    this.following=false;
    this.interactive=false;
    if(reason){
-    for(const text of this.steers)this.held.push({kind:'steer',text,reason:result?.reason==='turn_limit'?'turn limit':reason});
-    for(const text of this.follows)this.held.push({kind:'follow-up',text,reason});
-    this.steers=[];this.follows=[];
+    for(const {text} of this.steers)this.held.push({kind:'steer',text,reason:result?.reason==='turn_limit'?'turn limit':reason});
+    for(const {text} of this.follows)this.held.push({kind:'follow-up',text,reason});
+    this.queue=[];
     this.turnError='';
    }else if(this.follows.length){
-    this.dispatch(this.follows[0]!,undefined,true);
+    const next=this.follows[0]!;
+    next.locked=true;
+    this.dispatch(next.text,undefined,next);
     return;
    }
    this.phase='idle';this.draw();

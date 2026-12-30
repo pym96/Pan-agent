@@ -449,7 +449,7 @@ test('TURN/1 U1 · capacity follows live queue after partial or full drain, pres
    if(event.type!=='model.turn_settled'||event.turn!==2)return;
    active=frame();
    f.send('\x02');
-   details=f.ui.overlay!.lines[0]!;
+   details=f.ui.overlay!.lines.find(line=>line.startsWith('Pending')||line==='Empty')!;
    f.send('\x07');
    afterView=frame();
    retained=f.ui.editor.text;
@@ -597,15 +597,13 @@ test('ROUTE/1 D1 recover from API failure, malformed result, conflict and exhaus
   const text=kind==='conflict'?'完成后再测，现在先别写代码':'use the alternative';
   f.faux.setResponses([()=>{f.send(text+'\r');return response('done');},response('second')]);
   f.send('initial\r');
-  await wait(()=>f.events.some(e=>e.type==='model.turn_settled')&&/Unavailable|Invalid|Mixed timing|Limit|Unsure/.test(f.screen()));
-  f.send('\r');
-  assert.equal(f.ui.phase,'running');
+  await f.idle();
   assert.equal(calls,kind==='conflict'||kind==='budget'?0:1);
   assert.doesNotMatch(f.screen(),/private-canary/);
-  f.send(kind==='budget'?'\x14':'\x07');
-  await f.idle();
-  assert.equal(f.ui.editor.text,kind==='budget'?'':text);
-  assert.deepEqual(f.users(),kind==='budget'?[['initial'],['initial',text]]:[['initial']]);
+  assert.match(f.screen(),/Steer · (Unavailable|Invalid|Mixed timing|Limit|Unsure)/);
+  assert.equal(f.ui.editor.text,'');
+  assert.deepEqual(f.users(),[['initial'],['initial',text]]);
+  assert.equal(f.events.filter(e=>e.type==='run.started').length,1);
  }
 });
 
@@ -633,7 +631,7 @@ test('ROUTE/1 D1 protected drafts, paste tails, commands and limits cannot send'
  assert.deepEqual(f.users(),[['initial']]);
 });
 
-test('ROUTE/1 D1 repair · mixed scope holds the actual tool boundary until manual steer',async t=>{
+test('ROUTE/1 D1 repair · mixed scope automatically steers before the actual tool boundary',async t=>{
  for(const text of ['完成后再运行测试，但当前请终止所有写入。','Audit the changes. Lock the workspace.']){
   const f=await interactive(t);
   let calls=0;
@@ -643,15 +641,78 @@ test('ROUTE/1 D1 repair · mixed scope holds the actual tool boundary until manu
    response('updated')
   ]);
   f.send('initial\r');
-  await wait(()=>f.events.some(e=>e.type==='model.turn_settled'));
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(calls,text.startsWith('Audit')?1:0);
-  assert.match(f.screen(),/Paused.*(Mixed timing|Unsure)/);
-  assert.ok(!f.events.some(e=>e.type==='tool.started'||e.type==='run.terminal'));
-  f.send('\x14');
   await f.idle();
+  assert.equal(calls,text.startsWith('Audit')?1:0);
+  assert.match(f.screen(),/Steer · (Mixed timing|Unsure)/);
+  assert.ok(!f.events.some(e=>e.type==='tool.started'));
   assert.deepEqual(f.users(),[['initial'],['initial',text]]);
   assert.equal(f.events.filter(e=>e.type==='tool.skipped').length,1);
   assert.equal(f.events.filter(e=>e.type==='run.started').length,1);
  }
+});
+
+test('ENTER/1 F1 unsupported inference defaults to steering, exhausted conversation holds it',async t=>{
+ for(const turns of [1,8]){
+  const f=await interactive(t,turns);
+  f.adapter.forkIsolated=undefined;
+  f.faux.setResponses([()=>{f.send('inspect another file\r');return response('done');},response('ok')]);
+  f.send('initial\r');
+  await f.idle();
+  assert.match(f.screen(),/Steer · Unavailable/);
+  assert.deepEqual(f.users(),turns===1?[['initial']]:[['initial'],['initial','inspect another file']]);
+  if(turns===1){
+   f.send('\x02');
+   assert.match(f.ui.overlay!.lines.join(' '),/Held steer .*turn limit.*inspect another file/);
+  }
+ }
+});
+
+test('ENTER/1 G1 change a queued choice in either direction while the original exchange is still running',async t=>{
+ const f=await interactive(t);
+ const text='Stop now, summarize later';
+ f.faux.setResponses([
+  ()=>{
+   f.send(text+'\r');
+   f.send('Next, add tests\r');
+   f.send('draft');
+   f.send('\x02');
+   f.send('\x1b[D');
+   f.send('\x06');
+   f.send('\x02');
+   f.send('\x14');
+   return response('first');
+  },
+  response('steered'),response('followed')
+ ]);
+ f.send('initial\r');
+ await f.idle();
+ assert.deepEqual(f.users(),[['initial'],['initial','Next, add tests'],['initial','Next, add tests',text]]);
+ assert.equal(f.events.filter(e=>e.type==='run.started').length,2);
+ assert.equal(f.ui.editor.text,'draft');
+ assert.match(f.screen(),/Left\/Right.*Ctrl-T/);
+});
+
+test('ENTER/1 G1 a delayed queue key cannot change an in-flight snapshot, even for repeated text',async t=>{
+ const f=await interactive(t);
+ const text='Next, summarize';
+ f.faux.setResponses([
+  ()=>{
+   f.send(text+'\r');
+   f.send(text+'\x14');
+   f.send('\x02');
+   return response('first');
+  },
+  ()=>{
+   // The second item was selected, then reserved by this exchange.
+   f.send('\x06');
+   f.send('\x1b[D');
+   f.send('\x14'); // move the earlier follow-up into the next turn
+   return response('second');
+  },response('third')
+ ]);
+ f.send('initial\r');
+ await f.idle();
+ assert.deepEqual(f.users(),[['initial'],['initial',text],['initial',text,text]]);
+ assert.equal(f.events.filter(e=>e.type==='run.started').length,1);
+ assert.equal(f.events.filter(e=>e.type==='user.steered').length,2);
 });

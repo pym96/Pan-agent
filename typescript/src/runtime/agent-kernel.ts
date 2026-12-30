@@ -71,6 +71,8 @@ export type ProgressSink = (progress: SessionProgress) => void;
 export interface Steering {
 	readonly routing?: import("./turn-routing.ts").TurnRouting;
 	readonly pending: readonly string[];
+	/** Freeze timing before skipping a tool or sending this prefix to the provider. */
+	reserve?(): void;
 	acknowledge(count: number): void;
 }
 

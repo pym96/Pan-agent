@@ -49,13 +49,14 @@ test('ROUTE/1 E1 bilingual local rules only',()=>{
 
 async function harness(exchange:ModelAdapter['exchange'],task='Investigate duplicate checkout'){
  let observed:Intent|undefined;
- const router=new TurnRouting(choice=>{if(choice!=='dismiss')observed=choice;},()=>{});
+ const decisions:string[]=[];
+ const router=new TurnRouting((choice,text,reason)=>{if(choice!=='dismiss'){observed=choice;decisions.push(choice+':'+reason);}},()=>{});
  const adapter:ModelAdapter={providerId:'stub',modelId:'stub',reasoningLevel:'off',
   exchange:async()=>{throw Error('unexpected primary request');},forkIsolated:()=>({...adapter,exchange})};
  const ledger=new BudgetLedger();
  router.open({adapter,signal:new AbortController().signal,task,
   admission:await ledger.begin('test',limits),maxTurns:12,charge:()=>{}});
- return {router,ledger,observed:()=>observed};
+ return {router,ledger,observed:()=>observed,decisions};
 }
 
 test('ROUTE/1 E1 deterministic response controls only, no model quality estimate',async()=>{
@@ -73,9 +74,9 @@ test('ROUTE/1 E1 deterministic response controls only, no model quality estimate
   f.router.submit(text,'model');
   await tick();
   assert.equal(f.ledger.snapshot().modelCalls,1);
-  const observed=f.observed()??'ambiguous';
-  rows.push({text,expected,observed,ms:performance.now()-start});
-  assert.equal(!!f.router.barrier,expected==='ambiguous');
+  const observed=f.observed();
+  rows.push({text,expected:expected==='ambiguous'?'steer' as const:expected,observed,ms:performance.now()-start});
+  assert.equal(f.router.barrier,undefined);
   f.router.close();
  }
  report('scripted controls only',rows,'unknown (offline)');
@@ -119,16 +120,18 @@ test('ROUTE/1 D1 timeouts, capped calls, pre-admission override and ignored abor
   await tick();
   t.mock.timers.tick(5000);
   await tick();
-  assert.equal(f.router.reason,'Timeout');
+  assert.equal(f.router.barrier,undefined);
+  assert.equal(f.observed(),'steer');
   assert.ok(calls[i]?.signal.aborted);
   f.router.choose('dismiss');
  }
  f.router.submit('Another check','model');
- assert.equal(f.router.reason,'Limit');
+ assert.equal(f.router.barrier,undefined);
  late.resolve(response('follow_up'));
  await tick();
  assert.equal(calls.length,4);
- assert.equal(f.router.pending,'Another check');
+ assert.deepEqual(f.decisions,['steer:undefined',...Array(4).fill('steer:Timeout'),'steer:Limit']);
+ assert.equal(f.router.pending,undefined);
  assert.equal(f.observed(),'steer');
  assert.equal(f.ledger.snapshot().usage.status,'unavailable');
  f.router.close();
@@ -201,9 +204,7 @@ test('ROUTE/1 D1 repair · one timing cue cannot authorize multiple clauses, quo
   const f=await harness(async()=>response('follow_up'));
   f.router.submit(text,'model');
   await tick();
-  if(f.observed()!==undefined||!f.router.barrier||f.router.pending!==text)unsafe.push(text);
-  f.router.choose('steer');
-  if(f.observed()!=='steer')unsafe.push('override unavailable: '+text);
+  if(f.observed()!=='steer'||f.router.barrier||f.router.pending)unsafe.push(text);
   f.router.close();
  }
  assert.deepEqual(unsafe,[]);
@@ -237,4 +238,35 @@ test('ROUTE/1 D1 repair · URI authority credentials stay out of both auxiliary 
   }
  }
  assert.deepEqual(exposed,[]);
+});
+
+test('ENTER/1 E1 one Enter routes clear and uncertain inputs without manual timing',async()=>{
+ const samples:[string,Intent][]=[...rules,['完成后再运行测试，但当前请终止所有写入','ambiguous'],
+  ['“完成后再发”是什么意思？','ambiguous'],['Explain this decision','ambiguous']];
+ const rows=[];
+ for(const [text,intent] of samples){
+  const f=await harness(async()=>response('ambiguous'));
+  f.router.submit(text,'model');
+  await tick();
+  rows.push({text,intent,observed:f.observed()??'manual',blocked:!!f.router.barrier});
+  f.router.close();
+ }
+ console.log(JSON.stringify({label:'ENTER/1 offline timing',rows}));
+ for(const row of rows){
+  assert.equal(row.observed,row.intent==='ambiguous'?'steer':row.intent,row.text);
+  assert.equal(row.blocked,false,row.text);
+ }
+});
+
+test('ENTER/1 P1 mixed timing cannot silently route guarded input',async()=>{
+ for(const [text,task] of [['Summarize later, pause password checks now','investigate'],
+   ['现在停下，完成后再测','Explain token handling'],['Do not queue this for later','password=synthetic']] as const){
+  const f=await harness(async()=>response('follow_up'),task);
+  f.router.submit(text,'model');
+  await tick();
+  assert.equal(f.router.reason,'Private');
+  assert.equal(f.observed(),undefined);
+  assert.equal(f.ledger.snapshot().modelCalls,0);
+  f.router.close();
+ }
 });

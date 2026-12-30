@@ -199,8 +199,9 @@ for mode in modes:
             (root / "release.started").unlink()
             term.send("Read marker original\r")
             term.until(lambda: (root / "release.started").exists(), "second model gate")
+            (root / "release.intent").unlink()
             term.send("other request\r")
-            term.wait("Unsure")
+            term.wait("Classifying")
             term.wait("Ctrl-T Steer")
             term.send("\x07")
             term.wait("Dismissed")
@@ -211,6 +212,51 @@ for mode in modes:
             term.wait("· idle ·")
             assert "other request" not in requests.read_text().splitlines()[-1]
             print("ROUTE/1 installed 40x12 concurrent routing and dismissal PASS", flush=True)
+
+            # A model saying "ambiguous" must not leave the primary call
+            # waiting for a second key, even at the minimum screen size.
+            term.send("\x15")
+            (root / "release.intent").touch()
+            (root / "release").unlink()
+            (root / "release.started").unlink()
+            before = len(requests.read_text().splitlines())
+            term.send("Read marker original\r")
+            term.until(lambda: (root / "release.started").exists(), "third model gate")
+            term.send("Read marker another way\r")
+            term.wait("Steer · Unsure")
+            term.wait("Ctrl-B timing")
+            (root / "release").touch()
+            term.wait("Skipped for steer")
+            term.wait("Steer sent")
+            term.wait("Observed result")
+            term.wait("· idle ·")
+            calls = [json.loads(row) for row in requests.read_text().splitlines()[before:]]
+            assert len(calls) == 4 and "max_tokens" in calls[0]
+            assert calls[2]["messages"][-1] == {"role": "user", "content": "Read marker another way"}
+            assert "steered" in calls[2]["messages"][-2]["content"]
+
+            # Explicit correction of an automatically routed follow-up.
+            (root / "release").unlink()
+            (root / "release.started").unlink()
+            before = len(requests.read_text().splitlines())
+            term.send("Read marker original\r")
+            term.until(lambda: (root / "release.started").exists(), "fourth model gate")
+            term.send("Next, Read marker again\r")
+            term.wait("Pending Follow 1")
+            term.send("\x02")
+            term.wait("Left/Right")
+            term.wait("Ctrl-T Steer")
+            term.send("\x14")
+            term.wait("Pending Steer 1")
+            (root / "release").touch()
+            term.wait("Skipped for steer")
+            term.wait("Steer sent")
+            term.wait("Observed result")
+            term.wait("· idle ·")
+            calls = [json.loads(row) for row in requests.read_text().splitlines()[before:]]
+            assert len(calls) == 3 and "steered" in calls[1]["messages"][-2]["content"]
+            assert calls[1]["messages"][-1] == {"role": "user", "content": "Next, Read marker again"}
+            print("ENTER/1 installed 40x12 automatic fallback and optional timing correction PASS", flush=True)
         term.send("\x04")
         term.wait("Pan closed")
         assert term.process.wait(timeout=8) == 0
