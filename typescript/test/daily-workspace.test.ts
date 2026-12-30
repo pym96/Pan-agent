@@ -438,3 +438,42 @@ test('TURN/1 D1 · scoped tasks retain busy drafts and explicit exit discards pe
  assert.equal(f.users().length,2);
  assert.doesNotMatch(JSON.stringify(f.users()),/never|draft/);
 });
+
+test('TURN/1 U1 · capacity follows live queue after partial or full drain, preserving the ninth draft',async t=>{
+ for(const scenario of ['partial','complete','reuse']){
+  const f=await interactive(t);
+  // Inspect the latest primary frame, excluding earlier renders of a genuinely full queue.
+  const frame=()=>f.screen().split('\x1b[J').at(-1)!;
+  let full='',active='',details='',afterView='',retained='';
+  f.hooks.observe=event=>{
+   if(event.type!=='model.turn_settled'||event.turn!==2)return;
+   active=frame();
+   f.send('\x02');
+   details=f.ui.overlay!.lines[0]!;
+   f.send('\x07');
+   afterView=frame();
+   retained=f.ui.editor.text;
+   if(scenario==='reuse')f.send('\x14');
+  };
+  f.faux.setResponses([
+   ()=>{
+    for(let i=0;i<8;i++)f.send('queue'+i+(i===7&&scenario==='partial'?'\x06':'\x14'));
+    f.send('extra\x06');
+    full=frame();
+    return response('initial answer');
+   },response('steered'),response('done')
+  ]);
+  f.send('initial\r');
+  await f.idle();
+  assert.match(full,/Queue full/);
+  assert.equal(retained,'extra');
+  const hint=scenario==='partial'?/Pending Follow 1/:/Ctrl-T Steer.*Ctrl-F Follow-up/;
+  assert.match(active,hint);
+  assert.match(afterView,hint);
+  assert.match(details,scenario==='partial'?/Pending follow-up .*queue7/:/^Empty$/);
+  assert.doesNotMatch(frame(),/Queue full/);
+  assert.match(frame(),/idle/);
+  assert.equal(f.ui.editor.text,scenario==='reuse'?'':'extra');
+  assert.equal(f.users().at(-1)!.filter(text=>text==='extra').length,scenario==='reuse'?1:0);
+ }
+});

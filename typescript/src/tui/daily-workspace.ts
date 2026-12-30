@@ -440,6 +440,9 @@ export class DailyWorkspace {
   }
   this.draw();
  }
+ private get queueFull():boolean {
+  return this.held.length+this.steers.length+this.follows.length>=8;
+ }
  private enqueue(steer:boolean):void {
   const text=this.editor.text;
   if(!this.supported())return;
@@ -448,8 +451,7 @@ export class DailyWorkspace {
   else if(!text.trim())this.turnError='Write a plain text draft';
   else if(Buffer.byteLength(text)>8192)this.turnError='Over 8 KiB: shorten or use idle Enter';
   else if(this.selected.length||!ordinaryText(text,this.options.mode))this.turnError='Review needed: use idle Enter';
-  else if(this.held.length+this.steers.length+this.follows.length>=8)this.turnError='Queue full: Ctrl-B to inspect';
-  else{
+  else if(!this.queueFull){
    (steer?this.steers:this.follows).push(text);
    this.editor.clear();
    if(this.historyIndex!==undefined)this.restoreHistory();
@@ -459,6 +461,8 @@ export class DailyWorkspace {
  }
  private queueHint():string {
   if(this.phase==='cancelling')return '';
+  // Acknowledgment frees space without a keystroke, even during an active run.
+  if(this.phase==='running'&&this.interactive&&this.queueFull&&this.editor.text)return 'Queue full: Ctrl-B to inspect';
   if(this.turnError)return this.turnError;
   const pending=this.follows.length-Number(this.following);
   const state=[];
