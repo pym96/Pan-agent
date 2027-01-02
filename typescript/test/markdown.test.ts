@@ -176,3 +176,91 @@ test('approval prompts remain literal and TERM=dumb suppresses generated Markdow
  const pending=f.approval()!({requestId:'approval',tool:'bash',workspace:'/tmp',reason:'test',target:'**remove** `file`',metadata:[]},new AbortController().signal);
  assert.ok(f.frame().includes('**remove** `file`'));f.ui.key(undefined,{name:'g',ctrl:true});await pending;assert.equal(f.requests(),0);
 });
+
+test('CODE/1 C++ tokens are presentation only, including escapes and continuing comments',()=>{
+ for(const lang of ['cpp','C++','cxx title=demo']){
+  const lines=['ReportSubject(const ReportSubject& other) = delete;',
+   'auto* p = new ReportSubject; // error',
+   'auto n = 42; const char* s = "a\\" // **literal**"; /* comment',
+   'if ("x") */ return 0;'];
+  const rows=markdownRows(['~~~~'+lang,...lines,'~~~~','auto'].join('\n'),Infinity);
+  const color=(line:number)=>paintMarkdown(rows[line]!.cells,Infinity,true).text;
+  assert.match(color(1),/\x1b\[1;35mconst\x1b/);
+  assert.match(color(1),/\x1b\[1;35mdelete\x1b/);
+  assert.match(color(2),/\x1b\[2;39m\/\/ error\x1b/);
+  assert.match(color(3),/\x1b\[33m42\x1b/);
+  assert.match(color(3),/\x1b\[32m"a\\\\\" \/\/ \*\*literal\*\*"\x1b/);
+  assert.match(color(4),/\x1b\[2;39mif \("x"\) \*\/\x1b/);
+  assert.match(color(4),/\x1b\[1;35mreturn\x1b/);
+  assert.equal(color(6),'auto');
+  for(const [i,line] of lines.entries()){
+   const safe=terminalText(line);
+   assert.equal(stripVTControlCharacters(color(i+1)),safe);
+   assert.equal(paintMarkdown(rows[i+1]!.cells,Infinity,false).text,safe);
+  }
+ }
+});
+test('CODE/1 labels select only known grammars and fence state stays local',()=>{
+ for(const [lang,keyword,open,comment] of [
+  ['js','const','\x60','//'],['typescript','interface','\x60','//'],['py','def','"""','#']
+ ] as const){
+  const body=keyword+' count123 = '+open+'中👩‍💻\n'+comment+' return'+open+' '+comment+' done';
+  const lines=['~~~'+lang,body,'~~~','~~~'+lang,open+'unterminated','~~~','~~~'+lang,keyword,'~~~'];
+  const rows=markdownRows(lines.join('\n'),Infinity);
+  const color=(n:number)=>paintMarkdown(rows[n]!.cells,Infinity,true).text;
+  assert.ok(color(1).includes('\x1b[1;35m'+keyword+'\x1b'));
+  assert.ok(color(1).includes('count123'));
+  assert.ok(color(2).includes('\x1b[32m'+comment+' return'+open+'\x1b'));
+  assert.ok(color(2).includes('\x1b[2;39m'+comment+' done\x1b'));
+  assert.ok(color(8).includes('\x1b[1;35m'+keyword+'\x1b'));
+ }
+ for(const label of ['','constructor','__proto__','cppx','cpp\x1b]52;c;evil\x07']){
+  const rows=markdownRows('~~~'+label+'\nconst s = "hello"; // 2\n~~~',Infinity);
+  const colored=rows.map(r=>paintMarkdown(r.cells,Infinity,true).text);
+  assert.equal(colored[1],'\x1b[22;39m\x1b[36mconst s = "hello"; // 2\x1b[22;39m');
+  assert.ok(!colored.join('').includes('\x1b]'));
+ }
+});
+test('CODE/1 display handles long incomplete, mixed fences, hostile controls and narrow wraps',()=>{
+ const body='  const s = "界👩‍💻é\x1b[2J\u202e\x07'+'\\'.repeat(6000)+'\n~~~\n```\n  // literal';
+ const rows=markdownRows('````cpp\n'+body+'\n````\n# End',12);
+ const displayed=rows.slice(1,-2).map(row=>{
+  const color=paintMarkdown(row.cells,12,true);
+  assert.equal(stripVTControlCharacters(color.text),row.text);
+  assert.equal(color.used,paintMarkdown(row.cells,12,false).used);
+  assert.doesNotMatch(color.text,/\x1b\[2J|\u202e|\x07/);
+  assert.ok(color.text.endsWith('\x1b[22;39m'));
+  return row.text;
+ }).join('');
+ assert.equal(displayed,body.split('\n').map(terminalText).join(''));
+ assert.equal(rows.at(-1)?.text,'▌ End');
+});
+
+test('CODE/1 settled TUI keeps long source lines, source copy and plain mode identical',async t=>{
+ const source=['~~~cpp','  const char* msg = "several words must stay on the same source line"; // 42','~~~'].join('\n');
+ const rendered:string[]=[];
+ for(const color of [true,false]){
+  const old=process.env.NO_COLOR,term=process.env.TERM;
+  if(color)delete process.env.NO_COLOR;else process.env.NO_COLOR='1';
+  process.env.TERM='xterm';
+  const f=fixture();
+  if(old===undefined)delete process.env.NO_COLOR;else process.env.NO_COLOR=old;
+  if(term===undefined)delete process.env.TERM;else process.env.TERM=term;
+  f.output.columns=40;f.output.rows=12;
+  f.presentation.observe({type:'run.started',runId:'fixture',task:'inspect'});
+  f.presentation.observe({type:'model.turn_started',runId:'fixture',turn:1} as never);
+  f.presentation.settle({status:'completed',finalText:source,runId:'fixture',toolCalls:0} as never);
+  assert.equal(f.frame().includes('\x1b[1;35mconst'),color);
+  const visible=stripVTControlCharacters(f.frame());
+  assert.ok(visible.includes('│ '+source.split('\n')[1]));
+  rendered.push(visible.slice(visible.indexOf('Pan · Completed')));
+  assert.equal(f.ui.entries.find(e=>e.role==='Pan')?.text,source);
+  f.ui.key(undefined,{name:'y',ctrl:true});
+  const file=(f.ui as unknown as {lastCopyFile:string}).lastCopyFile;
+  t.after(()=>rm(dirname(file),{recursive:true,force:true}));
+  const copied=await readFile(file,'utf8');
+  assert.ok(copied.includes(source));assert.ok(!copied.includes('\x1b'));
+  assert.equal(f.requests(),0);
+ }
+ assert.equal(rendered[0],rendered[1]);
+});

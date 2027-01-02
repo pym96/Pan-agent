@@ -280,6 +280,8 @@ Runtime code has no third-party npm runtime dependencies. Build-time dependencie
 
 Interactive TUI assistant responses and the final response in `:replay` support ATX headings (`#` through `######`), unordered and numbered lists, `**bold**` / `__bold__`, single-backtick inline code and backtick/tilde fenced code with a language label. Code contents remain literal. Incomplete delimiters stay readable while streaming. `NO_COLOR` (including an empty value) or `TERM=dumb` disables Markdown color/emphasis styles; structural markers and text remain. The existing TUI still uses terminal cursor controls.
 
+Completed replies and replay color keywords, strings, numbers and comments in fenced C++ (`cpp`, `c++`, `cxx`), JavaScript (`js`, `javascript`), TypeScript (`ts`, `typescript`) and Python (`py`, `python`). The first word after the opening fence selects the language, ignoring case. Other blocks keep the plain code style. Streaming previews stay plain. Colors are approximate, especially in raw strings, embedded expressions and regex literals. Pan never runs the snippet to color it. Ctrl-Y keeps the original Markdown with the usual clipboard sanitization.
+
 This is a small display subset, not full CommonMark: nested inline formatting, escapes, tables, HTML, links, block quotes and setext headings fall back to readable literal text. Tool results, permission prompts, user input and non-TTY transcripts remain literal. Markdown is never written back to run archives. The terminal wraps finalized output and retains it within its scrollback limit.
 
 ## Missing credential
